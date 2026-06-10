@@ -1,0 +1,17 @@
+[project]
+name = "project"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "customtkinter>=5.2.2",
+    "libtorrent>=2.0.13",
+    "nyaapy>=0.7",
+    "pydantic>=2.13.4",
+    "pyinstaller>=6.20.0",
+    "requests>=2.34.2",
+]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.15.16",
+]
