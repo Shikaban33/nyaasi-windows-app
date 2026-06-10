@@ -1,4 +1,5 @@
 import os
+import threading
 import time
 
 import libtorrent as lt
@@ -32,71 +33,177 @@ def _create_optimized_session():
     return ses
 
 
+class DownloadManager:
+    """Manages a single torrent download with cancellation support."""
+
+    def __init__(self):
+        self._cancelled = False
+        self._session = None
+        self._handle = None
+        self._lock = threading.Lock()
+        self._cleanup_done = False
+
+    def is_cancelled(self):
+        """Check if download was cancelled."""
+        with self._lock:
+            return self._cancelled
+
+    def cancel(self):
+        """Cancel the download."""
+        with self._lock:
+            if self._cleanup_done:
+                return
+            self._cancelled = True
+            self._cleanup_done = True
+            if self._session and self._handle:
+                try:
+                    self._session.remove_torrent(self._handle)
+                except Exception:
+                    pass
+
+    def _safe_handle_call(self, method_name, default=None):
+        """Safely call a method on the handle, handling cancellation."""
+        try:
+            if self._handle is None:
+                return default
+            method = getattr(self._handle, method_name)
+            return method()
+        except (RuntimeError, Exception):
+            raise DownloadCancelledError("Download cancelled by user")
+
+    def download(
+        self,
+        magnet_link: str,
+        save_path: str,
+        timeout: int = 300,
+        progress_callback=None,
+    ) -> str:
+        """Download a torrent by magnet link with progress tracking."""
+        try:
+            os.makedirs(save_path, exist_ok=True)
+            self._session = _create_optimized_session()
+
+            params = {
+                "save_path": save_path,
+                "storage_mode": lt.storage_mode_t.storage_mode_sparse,
+            }
+
+            self._handle = lt.add_magnet_uri(self._session, magnet_link, params)
+
+            extra_trackers = [
+                "udp://tracker.opentrackr.org:1337/announce",
+                "udp://open.stealth.si:80/announce",
+            ]
+            for tracker in extra_trackers:
+                try:
+                    self._handle.add_tracker({"url": tracker})
+                except Exception:
+                    pass
+
+            start_time = time.time()
+            while True:
+                if self.is_cancelled():
+                    raise DownloadCancelledError("Download cancelled by user")
+
+                try:
+                    has_meta = self._handle.has_metadata()
+                    if has_meta:
+                        break
+                except RuntimeError:
+                    raise DownloadCancelledError("Download cancelled by user")
+
+                if time.time() - start_time > timeout:
+                    raise TimeoutError("Metadata timeout")
+                if progress_callback:
+                    try:
+                        name = self._handle.name()
+                    except RuntimeError:
+                        name = "Unknown"
+                    progress_callback({"status": "fetching_metadata", "name": name})
+                time.sleep(0.5)
+
+            try:
+                total_size = self._handle.torrent_file().total_size()
+            except RuntimeError:
+                raise DownloadCancelledError("Download cancelled by user")
+
+            while True:
+                if self.is_cancelled():
+                    raise DownloadCancelledError("Download cancelled by user")
+
+                try:
+                    status = self._handle.status()
+                    if status.state == lt.torrent_status.seeding:
+                        break
+                except RuntimeError:
+                    raise DownloadCancelledError("Download cancelled by user")
+
+                progress = status.progress * 100
+                speed_mbps = status.download_rate / 1024 / 1024
+                downloaded = status.total_done
+                peers = status.num_peers
+
+                if status.download_rate > 0:
+                    eta_seconds = (total_size - downloaded) / status.download_rate
+                    eta = f"{int(eta_seconds // 60)}m {int(eta_seconds % 60)}s"
+                else:
+                    eta = "∞"
+
+                if progress_callback:
+                    try:
+                        name = self._handle.name()
+                    except RuntimeError:
+                        name = "Unknown"
+                    progress_callback(
+                        {
+                            "status": "downloading",
+                            "name": name,
+                            "progress": progress,
+                            "speed": speed_mbps,
+                            "peers": peers,
+                            "downloaded": downloaded / 1024 / 1024,
+                            "total": total_size / 1024 / 1024,
+                            "eta": eta,
+                        }
+                    )
+
+                time.sleep(0.5)
+                if time.time() - start_time > timeout:
+                    raise TimeoutError("Download timeout")
+
+            if progress_callback:
+                try:
+                    name = self._handle.name()
+                except RuntimeError:
+                    name = "Unknown"
+                progress_callback({"status": "complete", "name": name})
+
+            try:
+                result_path = os.path.join(save_path, self._handle.name())
+                self._session.remove_torrent(self._handle)
+            except RuntimeError:
+                raise DownloadCancelledError("Download cancelled by user")
+            return result_path
+
+        except DownloadCancelledError:
+            raise
+        except Exception as e:
+            # Clean up on any error
+            self.cancel()
+            if "invalid torrent handle" in str(e).lower():
+                raise DownloadCancelledError("Download cancelled by user")
+            raise
+
+
+class DownloadCancelledError(Exception):
+    """Raised when download is cancelled by user."""
+
+    pass
+
+
 def download_by_magnet(
     magnet_link: str, save_path: str, timeout: int = 300, progress_callback=None
 ) -> str:
     """Download a torrent by magnet link with progress tracking."""
-    os.makedirs(save_path, exist_ok=True)
-    ses = _create_optimized_session()
-
-    params = {
-        "save_path": save_path,
-        "storage_mode": lt.storage_mode_t.storage_mode_sparse,
-    }
-
-    handle = lt.add_magnet_uri(ses, magnet_link, params)
-
-    extra_trackers = [
-        "udp://tracker.opentrackr.org:1337/announce",
-        "udp://open.stealth.si:80/announce",
-    ]
-    for tracker in extra_trackers:
-        handle.add_tracker({"url": tracker})
-
-    start_time = time.time()
-    while not handle.has_metadata():
-        if time.time() - start_time > timeout:
-            raise TimeoutError("Metadata timeout")
-        if progress_callback:
-            progress_callback({"status": "fetching_metadata", "name": handle.name()})
-        time.sleep(0.5)
-
-    total_size = handle.torrent_file().total_size()
-
-    while handle.status().state != lt.torrent_status.seeding:
-        s = handle.status()
-        progress = s.progress * 100
-        speed_mbps = s.download_rate / 1024 / 1024
-        downloaded = s.total_done
-        peers = s.num_peers
-
-        if s.download_rate > 0:
-            eta_seconds = (total_size - downloaded) / s.download_rate
-            eta = f"{int(eta_seconds // 60)}m {int(eta_seconds % 60)}s"
-        else:
-            eta = "∞"
-
-        if progress_callback:
-            progress_callback(
-                {
-                    "status": "downloading",
-                    "name": handle.name(),
-                    "progress": progress,
-                    "speed": speed_mbps,
-                    "peers": peers,
-                    "downloaded": downloaded / 1024 / 1024,
-                    "total": total_size / 1024 / 1024,
-                    "eta": eta,
-                }
-            )
-
-        time.sleep(0.5)
-        if time.time() - start_time > timeout:
-            raise TimeoutError("Download timeout")
-
-    if progress_callback:
-        progress_callback({"status": "complete", "name": handle.name()})
-
-    result_path = os.path.join(save_path, handle.name())
-    ses.remove_torrent(handle)
-    return result_path
+    manager = DownloadManager()
+    return manager.download(magnet_link, save_path, timeout, progress_callback)
