@@ -6,6 +6,7 @@ dependencies = [
     "customtkinter>=5.2.2",
     "libtorrent>=2.0.13",
     "nyaapy>=0.7",
+    "pillow>=12.2.0",
     "pydantic>=2.13.4",
     "pyinstaller>=6.20.0",
     "requests>=2.34.2",

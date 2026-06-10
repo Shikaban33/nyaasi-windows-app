@@ -6,36 +6,64 @@ import urllib.request
 
 
 def ensure_icon():
-    """Download a free anime-style icon if none exists."""
+    """Find or create icon.ico from available image files."""
     icon_path = "icon.ico"
     if os.path.exists(icon_path):
         return icon_path
 
-    # Free anime torrent icon from IconArchive (CC license)
-    icon_url = "https://icons.iconarchive.com/icons/icons8/windows-8/256/Anime-icon.png"
+    # Look for custom anime images
+    image_extensions = ['.png', '.jpg', '.jpeg', '.webp', '.bmp']
+    custom_images = [f for f in os.listdir('.') if any(f.lower().endswith(ext) for ext in image_extensions)]
 
-    print(f"Icon not found. Downloading anime icon...")
-    try:
-        # Try to download and convert to ICO
-        import urllib.request
-        temp_png = "temp_icon.png"
-        urllib.request.urlretrieve(icon_url, temp_png)
-
-        # Convert PNG to ICO using PIL if available
+    if custom_images:
+        img_file = custom_images[0]
+        print(f"Found custom image: {img_file}")
         try:
             from PIL import Image
-            img = Image.open(temp_png)
-            img.save(icon_path, format='ICO', sizes=[(256, 256), (128, 128), (64, 64), (32, 32), (16, 16)])
-            os.remove(temp_png)
-            print(f"✓ Created {icon_path}")
+            img = Image.open(img_file)
+            # Resize to square if needed
+            if img.width != img.height:
+                size = min(img.width, img.height)
+                left = (img.width - size) // 2
+                top = (img.height - size) // 2
+                img = img.crop((left, top, left + size, top + size))
+            img = img.resize((256, 256), Image.Resampling.LANCZOS)
+            # All Windows standard icon sizes for crisp display at any zoom level
+            img.save(icon_path, format='ICO', sizes=[
+                (256, 256),  # Extra large icons
+                (128, 128),  # Large icons
+                (96, 96),    # Large icons (alternative)
+                (64, 64),    # Medium icons
+                (48, 48),    # Medium icons (alternative)
+                (32, 32),    # Small icons
+                (24, 24),    # Details view
+                (16, 16),    # List view / taskbar small
+            ])
+            print(f"✓ Created {icon_path} from {img_file}")
             return icon_path
         except ImportError:
-            # If PIL not available, just use the PNG (PyInstaller supports it)
-            os.rename(temp_png, icon_path.replace('.ico', '.png'))
-            print("Note: Install Pillow for proper .ico conversion: uv add pillow")
-            return icon_path.replace('.ico', '.png')
+            print("Install Pillow: uv add pillow")
+            return None
+        except Exception as e:
+            print(f"Could not convert image: {e}")
+
+    # Fallback: download default anime icon
+    print("No custom image found. Downloading default anime icon...")
+    try:
+        icon_url = "https://icons.iconarchive.com/icons/icons8/windows-8/256/Anime-icon.png"
+        temp_png = "temp_icon.png"
+        urllib.request.urlretrieve(icon_url, temp_png)
+        from PIL import Image
+        img = Image.open(temp_png)
+        img.save(icon_path, format='ICO', sizes=[
+            (256, 256), (128, 128), (96, 96), (64, 64),
+            (48, 48), (32, 32), (24, 24), (16, 16)
+        ])
+        os.remove(temp_png)
+        print(f"✓ Created {icon_path}")
+        return icon_path
     except Exception as e:
-        print(f"Could not download icon: {e}")
+        print(f"Could not create icon: {e}")
         return None
 
 
