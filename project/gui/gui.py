@@ -18,13 +18,13 @@ try:
 except ImportError:
     _PIL_AVAILABLE = False
 
-from project.category_handler import (
+from project.backend.category_handler import (
     get_categories,
     get_categories_names,
     get_subcategories,
 )
-from project.downloader import DownloadManager, download_by_magnet
-from project.nyaasi_handler import search_by_category
+from project.backend.downloader import DownloadManager, download_by_magnet
+from project.backend.nyaasi_handler import search_by_category
 
 SETTINGS_FILE = os.path.join(os.path.expanduser("~"), ".nyaatorrent_settings.json")
 

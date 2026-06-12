@@ -90,11 +90,12 @@ def build():
 
         # Include project modules
         "--add-data=project/__init__.py;project",
-        "--add-data=project/mappings.py;project",
-        "--add-data=project/types.py;project",
-        "--add-data=project/category_handler.py;project",
-        "--add-data=project/nyaasi_handler.py;project",
-        "--add-data=project/downloader.py;project",
+        "--add-data=project/backend/__init__.py;project/backend",
+        "--add-data=project/backend/mappings.py;project/backend",
+        "--add-data=project/backend/types.py;project/backend",
+        "--add-data=project/backend/category_handler.py;project/backend",
+        "--add-data=project/backend/nyaasi_handler.py;project/backend",
+        "--add-data=project/backend/downloader.py;project/backend",
         "--add-data=project/gui/__init__.py;project/gui",
         "--add-data=project/gui/gui.py;project/gui",
 

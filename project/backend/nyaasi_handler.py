@@ -1,6 +1,6 @@
 from nyaapy.nyaasi.nyaa import Nyaa
 
-from project.types import NyasiiResponse
+from project.backend.types import NyasiiResponse
 
 
 def _torrent_to_model(torrent) -> NyasiiResponse:

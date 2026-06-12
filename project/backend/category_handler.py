@@ -1,4 +1,4 @@
-from project.mappings import categories, categoriesNames, subcategories
+from project.backend.mappings import categories, categoriesNames, subcategories
 
 
 def get_categories_names():

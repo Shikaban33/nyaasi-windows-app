@@ -1,10 +1,10 @@
-from project.category_handler import (
+from project.backend.category_handler import (
     get_all_subcategories,
     get_categories,
     get_categories_names,
 )
-from project.downloader import download_by_magnet
-from project.nyaasi_handler import search_by_category
+from project.backend.downloader import download_by_magnet
+from project.backend.nyaasi_handler import search_by_category
 
 if __name__ == "__main__":
     categories = get_categories()
