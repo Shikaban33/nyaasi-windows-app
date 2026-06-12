@@ -14,6 +14,7 @@ import customtkinter as ctk
 
 try:
     from PIL import Image, ImageGrab, ImageTk
+
     _PIL_AVAILABLE = True
 except ImportError:
     _PIL_AVAILABLE = False
@@ -39,36 +40,40 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 }
 
 _SIZE_UNITS: dict[str, float] = {
-    "b":   1 / (1024 ** 2),
-    "kb":  1 / 1024, "kib": 1 / 1024,
-    "mb":  1,        "mib": 1,
-    "gb":  1024,     "gib": 1024,
-    "tb":  1024 ** 2, "tib": 1024 ** 2,
+    "b": 1 / (1024**2),
+    "kb": 1 / 1024,
+    "kib": 1 / 1024,
+    "mb": 1,
+    "mib": 1,
+    "gb": 1024,
+    "gib": 1024,
+    "tb": 1024**2,
+    "tib": 1024**2,
 }
 _SIZE_RE = re.compile(r"([\d.]+)\s*(\w+)")
 
 COLORS: dict[str, Any] = {
-    "primary":   "#6366F1",
-    "p_hover":   "#4F46E5",
+    "primary": "#6366F1",
+    "p_hover": "#4F46E5",
     "secondary": "#10B981",
-    "accent":    "#EC4899",
-    "danger":    "#EF4444",
-    "warning":   "#F59E0B",
-    "glass":     ("#FFFFFF", "#2D2D44"),
+    "accent": "#EC4899",
+    "danger": "#EF4444",
+    "warning": "#F59E0B",
+    "glass": ("#FFFFFF", "#2D2D44"),
 }
 
 DROPDOWN_COLORS: dict[str, Any] = {
-    "primary":       COLORS["primary"],
+    "primary": COLORS["primary"],
     "primary_hover": COLORS["p_hover"],
-    "menu_bg":       ("#FFFFFF", "#2D2D44"),
-    "item_hover":    ("#E8E8E8", "#3D3D5C"),
-    "text":          ("#000000", "#FFFFFF"),
+    "menu_bg": ("#FFFFFF", "#2D2D44"),
+    "item_hover": ("#E8E8E8", "#3D3D5C"),
+    "text": ("#000000", "#FFFFFF"),
 }
 
-BTN_H      = 38
+BTN_H = 38
 BTN_RADIUS = BTN_H // 2
 
-SORT_OPTIONS  = ["Default", "Size ↑↓", "Seeders ↑↓", "Leechers ↑↓"]
+SORT_OPTIONS = ["Default", "Size ↑↓", "Seeders ↑↓", "Leechers ↑↓"]
 LIMIT_OPTIONS = ["10", "20", "50", "100"]
 
 
@@ -93,7 +98,7 @@ def _fade(
             if on_done:
                 on_done()
             return
-        t   = step / steps
+        t = step / steps
         val = start + (end - start) * _ease_out(t)
         on_step(val)
         widget.after(interval, lambda: _tick(step + 1))
@@ -154,7 +159,7 @@ def _sub_id_for_name(cat_id: Any, sub_name: str) -> int:
 
 class CustomDropdown(ctk.CTkFrame):
     _OPEN: set = set()
-    _ARROW_OPEN  = ["▼", "▾", "▴", "▲"]
+    _ARROW_OPEN = ["▼", "▾", "▴", "▲"]
     _ARROW_CLOSE = ["▲", "▴", "▾", "▼"]
 
     def __init__(
@@ -170,28 +175,32 @@ class CustomDropdown(ctk.CTkFrame):
         **kwargs,
     ) -> None:
         super().__init__(master, fg_color="transparent", **kwargs)
-        self._values        = values or []
-        self._variable      = variable
-        self._command       = command
-        self._width         = width
-        self._height        = height
-        self._font          = font or ctk.CTkFont(family="Segoe UI", size=13)
-        self._colors        = colors or DROPDOWN_COLORS
+        self._values = values or []
+        self._variable = variable
+        self._command = command
+        self._width = width
+        self._height = height
+        self._font = font or ctk.CTkFont(family="Segoe UI", size=13)
+        self._colors = colors or DROPDOWN_COLORS
         self._popup: ctk.CTkToplevel | None = None
-        self._closing       = False
-        self._arrow_job     = None
+        self._closing = False
+        self._arrow_job = None
         # FIX #8: always initialised so _close_popup never hits AttributeError
         self._outside_click_id: str | None = None
         # FIX #1: per-row state {frame_id: {"job": after_id|None, "current_rgb": tuple}}
         self._hover_state: dict[int, dict] = {}
 
-        initial = variable.get() if variable else (self._values[0] if self._values else "")
+        initial = (
+            variable.get() if variable else (self._values[0] if self._values else "")
+        )
         self._current_label = initial
 
         self.button = ctk.CTkButton(
             self,
             text=self._label(initial, False),
-            width=width, height=height, font=self._font,
+            width=width,
+            height=height,
+            font=self._font,
             corner_radius=height // 2,
             fg_color=self._colors["primary"],
             hover_color=self._colors["primary_hover"],
@@ -208,7 +217,9 @@ class CustomDropdown(ctk.CTkFrame):
 
     def _on_var_change(self, *_) -> None:
         try:
-            self.button.configure(text=self._label(self._variable.get(), self._is_open()))
+            self.button.configure(
+                text=self._label(self._variable.get(), self._is_open())
+            )
             self._current_label = self._variable.get()
         except Exception:
             pass
@@ -227,7 +238,9 @@ class CustomDropdown(ctk.CTkFrame):
         except Exception:
             return
         if step < len(frames) - 1:
-            self._arrow_job = self.button.after(40, lambda: self._animate_arrow(frames, step + 1))
+            self._arrow_job = self.button.after(
+                40, lambda: self._animate_arrow(frames, step + 1)
+            )
 
     @staticmethod
     def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
@@ -239,13 +252,15 @@ class CustomDropdown(ctk.CTkFrame):
         r, g, b_ = (int(a[i] + (b[i] - a[i]) * t) for i in range(3))
         return f"#{r:02x}{g:02x}{b_:02x}"
 
-    def _bind_hover_animation(self, frame: ctk.CTkFrame, hover_hex: str, lbl: ctk.CTkLabel) -> None:
+    def _bind_hover_animation(
+        self, frame: ctk.CTkFrame, hover_hex: str, lbl: ctk.CTkLabel
+    ) -> None:
         # FIX #1: track current_rgb per frame so Leave always starts from actual
         # current colour, not the original normal_rgb captured at bind-time.
-        is_dark    = ctk.get_appearance_mode() == "Dark"
+        is_dark = ctk.get_appearance_mode() == "Dark"
         normal_rgb = (45, 45, 68) if is_dark else (232, 232, 232)
-        hover_rgb  = self._hex_to_rgb(hover_hex.lstrip("#"))
-        fid        = id(frame)
+        hover_rgb = self._hex_to_rgb(hover_hex.lstrip("#"))
+        fid = id(frame)
         self._hover_state[fid] = {"job": None, "current_rgb": normal_rgb}
 
         def _cancel() -> None:
@@ -266,8 +281,10 @@ class CustomDropdown(ctk.CTkFrame):
                 frame.configure(fg_color=final_hex)
                 self._hover_state[fid]["job"] = None
                 return
-            t     = _ease_out(step / 10)
-            mixed = tuple(int(start_rgb[i] + (target_rgb[i] - start_rgb[i]) * t) for i in range(3))
+            t = _ease_out(step / 10)
+            mixed = tuple(
+                int(start_rgb[i] + (target_rgb[i] - start_rgb[i]) * t) for i in range(3)
+            )
             color = f"#{mixed[0]:02x}{mixed[1]:02x}{mixed[2]:02x}"
             self._hover_state[fid]["current_rgb"] = mixed
             frame.configure(fg_color=color)
@@ -289,7 +306,9 @@ class CustomDropdown(ctk.CTkFrame):
         lbl.bind("<Leave>", _on_leave)
 
     def _is_open(self) -> bool:
-        return self._popup is not None and self._popup.winfo_exists() and not self._closing
+        return (
+            self._popup is not None and self._popup.winfo_exists() and not self._closing
+        )
 
     def _toggle_popup(self) -> None:
         if self._is_open():
@@ -307,8 +326,8 @@ class CustomDropdown(ctk.CTkFrame):
         self._animate_arrow(self._ARROW_OPEN)
 
         is_dark = ctk.get_appearance_mode() == "Dark"
-        bg      = pick(self._colors["menu_bg"], is_dark)
-        text_c  = pick(self._colors["text"], is_dark)
+        bg = pick(self._colors["menu_bg"], is_dark)
+        text_c = pick(self._colors["text"], is_dark)
         hover_c = pick(self._colors["item_hover"], is_dark)
 
         x = self.winfo_rootx()
@@ -321,20 +340,30 @@ class CustomDropdown(ctk.CTkFrame):
         popup.attributes("-alpha", 0.0)
         self._popup = popup
 
-        container = ctk.CTkFrame(popup, fg_color=bg, corner_radius=12, border_width=1,
-                                 border_color=("#D1D5DB", "#3D3D5C"))
+        container = ctk.CTkFrame(
+            popup,
+            fg_color=bg,
+            corner_radius=12,
+            border_width=1,
+            border_color=("#D1D5DB", "#3D3D5C"),
+        )
         container.pack(fill="both", expand=True, padx=3, pady=3)
 
         for value in self._values:
             # FIX #7: full pill radius — rows are rounded, not flat rectangles
-            row = ctk.CTkFrame(container, fg_color="transparent", corner_radius=BTN_RADIUS, height=34)
+            row = ctk.CTkFrame(
+                container, fg_color="transparent", corner_radius=BTN_RADIUS, height=34
+            )
             row.pack(fill="x", padx=6, pady=2)
             row.pack_propagate(False)
 
             lbl = ctk.CTkLabel(
-                row, text=value,
+                row,
+                text=value,
                 font=ctk.CTkFont(family="Segoe UI", size=13),
-                text_color=text_c, fg_color="transparent", anchor="w",
+                text_color=text_c,
+                fg_color="transparent",
+                anchor="w",
             )
             lbl.pack(fill="both", expand=True, padx=14)
 
@@ -346,12 +375,22 @@ class CustomDropdown(ctk.CTkFrame):
         popup_h = len(self._values) * 38 + 16
         popup.geometry(f"{popup_w}x{popup_h}+{x}+{y}")
 
-        _fade(popup, 0.0, 1.0, 150, 15,
-              on_step=lambda a: popup.attributes("-alpha", a) if popup.winfo_exists() else None)
+        _fade(
+            popup,
+            0.0,
+            1.0,
+            150,
+            15,
+            on_step=lambda a: (
+                popup.attributes("-alpha", a) if popup.winfo_exists() else None
+            ),
+        )
 
         # FIX #2: store binding id so it can be cleanly unbound on close
         root = self.winfo_toplevel()
-        self._outside_click_id = root.bind("<ButtonPress>", self._on_outside_press, add="+")
+        self._outside_click_id = root.bind(
+            "<ButtonPress>", self._on_outside_press, add="+"
+        )
 
     def _on_outside_press(self, event) -> None:
         if not self._is_open():
@@ -361,7 +400,7 @@ class CustomDropdown(ctk.CTkFrame):
         pw, ph = popup.winfo_width(), popup.winfo_height()
         bx, by = self.button.winfo_rootx(), self.button.winfo_rooty()
         bw, bh = self.button.winfo_width(), self.button.winfo_height()
-        in_popup  = px <= event.x_root <= px + pw and py <= event.y_root <= py + ph
+        in_popup = px <= event.x_root <= px + pw and py <= event.y_root <= py + ph
         on_button = bx <= event.x_root <= bx + bw and by <= event.y_root <= by + bh
         if not in_popup and not on_button:
             self._close_popup()
@@ -390,13 +429,21 @@ class CustomDropdown(ctk.CTkFrame):
                     popup.destroy()
                 except Exception:
                     pass
-            self._popup   = None
+            self._popup = None
             self._closing = False
 
         if popup and popup.winfo_exists():
-            _fade(popup, 1.0, 0.0, 120, 12,
-                  on_step=lambda a: popup.attributes("-alpha", a) if popup.winfo_exists() else None,
-                  on_done=lambda: self.after(10, _destroy))
+            _fade(
+                popup,
+                1.0,
+                0.0,
+                120,
+                12,
+                on_step=lambda a: (
+                    popup.attributes("-alpha", a) if popup.winfo_exists() else None
+                ),
+                on_done=lambda: self.after(10, _destroy),
+            )
         else:
             self.after(10, _destroy)
 
@@ -430,7 +477,6 @@ class CustomDropdown(ctk.CTkFrame):
 
 
 class NyaaApp(ctk.CTk):
-
     def __init__(self) -> None:
         super().__init__()
         self.settings = load_settings()
@@ -442,19 +488,19 @@ class NyaaApp(ctk.CTk):
         ctk.set_appearance_mode(self.settings["theme"])
         ctk.set_default_color_theme("dark-blue")
 
-        self.font_title   = ctk.CTkFont(family="Segoe UI", size=22, weight="bold")
+        self.font_title = ctk.CTkFont(family="Segoe UI", size=22, weight="bold")
         self.font_section = ctk.CTkFont(family="Segoe UI", size=14, weight="bold")
-        self.font_body    = ctk.CTkFont(family="Segoe UI", size=13)
-        self.font_btn     = ctk.CTkFont(family="Segoe UI", size=13, weight="bold")
-        self.font_label   = ctk.CTkFont(family="Segoe UI", size=11)
+        self.font_body = ctk.CTkFont(family="Segoe UI", size=13)
+        self.font_btn = ctk.CTkFont(family="Segoe UI", size=13, weight="bold")
+        self.font_label = ctk.CTkFont(family="Segoe UI", size=11)
 
         self.active_downloads: dict[int, dict[str, Any]] = {}
-        self.download_counter  = 0
+        self.download_counter = 0
         self.result_widgets: list[ctk.CTkFrame] = []
-        self.sort_ascending    = self.settings["sort_ascending"]
+        self.sort_ascending = self.settings["sort_ascending"]
         self._theme_transitioning = False
 
-        self.categories     = get_categories()
+        self.categories = get_categories()
         self.category_names = get_categories_names()
 
         self._configure_grid()
@@ -473,71 +519,115 @@ class NyaaApp(ctk.CTk):
             self.grid_rowconfigure(row, weight=weight)
 
     def _build_header(self) -> None:
-        frame = ctk.CTkFrame(self, fg_color=COLORS["glass"], corner_radius=16, border_width=0)
+        frame = ctk.CTkFrame(
+            self, fg_color=COLORS["glass"], corner_radius=16, border_width=0
+        )
         frame.grid(row=0, column=0, pady=(16, 8), padx=20, sticky="ew")
-        ctk.CTkLabel(frame, text="⚡ NyaaTorrent",
-                     font=self.font_title, text_color=COLORS["primary"]
-                     ).pack(side="left", padx=20, pady=12)
-        ctk.CTkLabel(frame, text="Anime Torrent Search",
-                     font=self.font_label, text_color=("#888888", "#888888")
-                     ).pack(side="left", padx=(0, 16), pady=(14, 0))
+        ctk.CTkLabel(
+            frame,
+            text="⚡ NyaaTorrent",
+            font=self.font_title,
+            text_color=COLORS["primary"],
+        ).pack(side="left", padx=20, pady=12)
+        ctk.CTkLabel(
+            frame,
+            text="Anime Torrent Search",
+            font=self.font_label,
+            text_color=("#888888", "#888888"),
+        ).pack(side="left", padx=(0, 16), pady=(14, 0))
 
     def _build_controls(self) -> None:
-        frame = ctk.CTkFrame(self, fg_color=COLORS["glass"], corner_radius=16, border_width=0)
+        frame = ctk.CTkFrame(
+            self, fg_color=COLORS["glass"], corner_radius=16, border_width=0
+        )
         frame.grid(row=1, column=0, pady=8, padx=20, sticky="ew")
 
         inner = ctk.CTkFrame(frame, fg_color="transparent")
         inner.pack(fill="x", padx=16, pady=12)
 
         self.keyword_entry = ctk.CTkEntry(
-            inner, placeholder_text="Search anime, movies, music...",
-            height=BTN_H, font=self.font_body, corner_radius=BTN_RADIUS,
-            border_width=1, border_color=("#D1D5DB", "#3D3D5C"),
+            inner,
+            placeholder_text="Search anime, movies, music...",
+            height=BTN_H,
+            font=self.font_body,
+            corner_radius=BTN_RADIUS,
+            border_width=1,
+            border_color=("#D1D5DB", "#3D3D5C"),
         )
         self.keyword_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self.keyword_entry.bind("<Return>", lambda _: self._search())
 
         self.category_var = ctk.StringVar(value=self.settings["default_category"])
         self.category_dropdown = CustomDropdown(
-            inner, values=list(self.category_names.values()),
-            variable=self.category_var, command=self._update_subcategories,
-            width=130, height=BTN_H, font=self.font_body, colors=DROPDOWN_COLORS,
+            inner,
+            values=list(self.category_names.values()),
+            variable=self.category_var,
+            command=self._update_subcategories,
+            width=130,
+            height=BTN_H,
+            font=self.font_body,
+            colors=DROPDOWN_COLORS,
         )
         self.category_dropdown.pack(side="left", padx=4)
 
         self.subcategory_var = ctk.StringVar(value=self.settings["default_subcategory"])
         self.subcategory_dropdown = CustomDropdown(
-            inner, values=["All"], variable=self.subcategory_var,
-            width=160, height=BTN_H, font=self.font_body, colors=DROPDOWN_COLORS,
+            inner,
+            values=["All"],
+            variable=self.subcategory_var,
+            width=160,
+            height=BTN_H,
+            font=self.font_body,
+            colors=DROPDOWN_COLORS,
         )
         self.subcategory_dropdown.pack(side="left", padx=4)
         self._update_subcategories(self.settings["default_category"])
 
         ctk.CTkButton(
-            inner, text="Search", command=self._search,
-            width=100, height=BTN_H, font=self.font_btn,
-            fg_color=COLORS["primary"], hover_color=COLORS["p_hover"],
+            inner,
+            text="Search",
+            command=self._search,
+            width=100,
+            height=BTN_H,
+            font=self.font_btn,
+            fg_color=COLORS["primary"],
+            hover_color=COLORS["p_hover"],
             corner_radius=BTN_RADIUS,
         ).pack(side="left", padx=(8, 0))
 
         self.limit_var = ctk.StringVar(value=self.settings["default_limit"])
         CustomDropdown(
-            inner, values=LIMIT_OPTIONS, variable=self.limit_var,
-            width=72, height=BTN_H, font=self.font_body,
-            command=self._on_limit_change, colors=DROPDOWN_COLORS,
+            inner,
+            values=LIMIT_OPTIONS,
+            variable=self.limit_var,
+            width=72,
+            height=BTN_H,
+            font=self.font_body,
+            command=self._on_limit_change,
+            colors=DROPDOWN_COLORS,
         ).pack(side="left", padx=(12, 4))
 
         self.sort_var = ctk.StringVar(value=self.settings["default_sort"])
         CustomDropdown(
-            inner, values=SORT_OPTIONS, variable=self.sort_var,
-            width=130, height=BTN_H, font=self.font_body,
-            command=self._on_sort_change, colors=DROPDOWN_COLORS,
+            inner,
+            values=SORT_OPTIONS,
+            variable=self.sort_var,
+            width=130,
+            height=BTN_H,
+            font=self.font_body,
+            command=self._on_sort_change,
+            colors=DROPDOWN_COLORS,
         ).pack(side="left", padx=4)
 
         self.sort_dir_btn = ctk.CTkButton(
-            inner, text="▼", width=BTN_H, height=BTN_H, font=self.font_body,
+            inner,
+            text="▼",
+            width=BTN_H,
+            height=BTN_H,
+            font=self.font_body,
             corner_radius=BTN_RADIUS,
-            fg_color=("#E5E7EB", "#374151"), hover_color=("#D1D5DB", "#4B5563"),
+            fg_color=("#E5E7EB", "#374151"),
+            hover_color=("#D1D5DB", "#4B5563"),
             command=self._toggle_sort_direction,
         )
         self.sort_dir_btn.pack(side="left", padx=4)
@@ -545,9 +635,12 @@ class NyaaApp(ctk.CTk):
         self.theme_btn = ctk.CTkButton(
             inner,
             text="☀" if self.settings["theme"] == "dark" else "☾",
-            width=BTN_H, height=BTN_H, font=ctk.CTkFont(size=15),
+            width=BTN_H,
+            height=BTN_H,
+            font=ctk.CTkFont(size=15),
             corner_radius=BTN_RADIUS,
-            fg_color=COLORS["accent"], hover_color="#DB2777",
+            fg_color=COLORS["accent"],
+            hover_color="#DB2777",
             command=self._toggle_theme,
         )
         self.theme_btn.pack(side="left", padx=4)
@@ -555,9 +648,14 @@ class NyaaApp(ctk.CTk):
     def _build_results_header(self) -> None:
         frame = ctk.CTkFrame(self, fg_color="transparent")
         frame.grid(row=2, column=0, pady=(8, 2), padx=20, sticky="ew")
-        ctk.CTkLabel(frame, text="Search Results", font=self.font_section).pack(side="left")
+        ctk.CTkLabel(frame, text="Search Results", font=self.font_section).pack(
+            side="left"
+        )
         self.results_count = ctk.CTkLabel(
-            frame, text="", font=self.font_label, text_color=("#888888", "#888888"),
+            frame,
+            text="",
+            font=self.font_label,
+            text_color=("#888888", "#888888"),
         )
         self.results_count.pack(side="left", padx=(8, 0))
 
@@ -572,10 +670,17 @@ class NyaaApp(ctk.CTk):
 
         header = ctk.CTkFrame(panel, fg_color="transparent")
         header.pack(fill="x", padx=16, pady=(10, 4))
-        ctk.CTkLabel(header, text="Active Downloads",
-                     font=self.font_section, text_color=COLORS["primary"]).pack(side="left")
+        ctk.CTkLabel(
+            header,
+            text="Active Downloads",
+            font=self.font_section,
+            text_color=COLORS["primary"],
+        ).pack(side="left")
         self.downloads_count = ctk.CTkLabel(
-            header, text="(0)", font=self.font_label, text_color=("#888888", "#888888"),
+            header,
+            text="(0)",
+            font=self.font_label,
+            text_color=("#888888", "#888888"),
         )
         self.downloads_count.pack(side="left", padx=(8, 0))
 
@@ -585,34 +690,51 @@ class NyaaApp(ctk.CTk):
         self.downloads_scroll.pack(fill="x", padx=10, pady=(0, 10), expand=True)
 
         self.empty_label = ctk.CTkLabel(
-            self.downloads_scroll, text="No active downloads",
-            font=self.font_label, text_color=("#888888", "#888888"),
+            self.downloads_scroll,
+            text="No active downloads",
+            font=self.font_label,
+            text_color=("#888888", "#888888"),
         )
         self.empty_label.pack(pady=16)
 
     def _build_bottom_bar(self) -> None:
-        frame = ctk.CTkFrame(self, fg_color=COLORS["glass"], corner_radius=16, border_width=0)
+        frame = ctk.CTkFrame(
+            self, fg_color=COLORS["glass"], corner_radius=16, border_width=0
+        )
         frame.grid(row=5, column=0, pady=(0, 16), padx=20, sticky="ew")
 
         inner = ctk.CTkFrame(frame, fg_color="transparent")
         inner.pack(fill="x", padx=16, pady=10)
 
-        ctk.CTkLabel(inner, text="Save to", font=self.font_body,
-                     text_color=("#444444", "#AAAAAA")).pack(side="left", padx=(0, 10))
+        ctk.CTkLabel(
+            inner,
+            text="Save to",
+            font=self.font_body,
+            text_color=("#444444", "#AAAAAA"),
+        ).pack(side="left", padx=(0, 10))
 
         self.path_entry = ctk.CTkEntry(
-            inner, placeholder_text="Choose download folder...",
-            height=BTN_H, font=self.font_body, corner_radius=BTN_RADIUS,
-            border_width=1, border_color=("#D1D5DB", "#3D3D5C"),
+            inner,
+            placeholder_text="Choose download folder...",
+            height=BTN_H,
+            font=self.font_body,
+            corner_radius=BTN_RADIUS,
+            border_width=1,
+            border_color=("#D1D5DB", "#3D3D5C"),
         )
         self.path_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self.path_entry.insert(0, self.settings["download_path"])
         self.path_entry.bind("<FocusOut>", lambda _: self._save_path())
 
         ctk.CTkButton(
-            inner, text="Browse", command=self._browse,
-            width=90, height=BTN_H, font=self.font_btn,
-            fg_color=("#6B7280", "#4B5563"), hover_color=("#4B5563", "#6B7280"),
+            inner,
+            text="Browse",
+            command=self._browse,
+            width=90,
+            height=BTN_H,
+            font=self.font_btn,
+            fg_color=("#6B7280", "#4B5563"),
+            hover_color=("#4B5563", "#6B7280"),
             corner_radius=BTN_RADIUS,
         ).pack(side="left")
 
@@ -622,7 +744,7 @@ class NyaaApp(ctk.CTk):
         if self._theme_transitioning:
             return
         self._theme_transitioning = True
-        current  = ctk.get_appearance_mode()
+        current = ctk.get_appearance_mode()
         new_mode = "light" if current == "Dark" else "dark"
         if _PIL_AVAILABLE:
             self._theme_crossfade(new_mode)
@@ -675,9 +797,17 @@ class NyaaApp(ctk.CTk):
                 pass
             self._theme_transitioning = False
 
-        _fade(self, 1.0, 0.0, 300, 20,
-              on_step=lambda a: overlay.attributes("-alpha", a) if overlay.winfo_exists() else None,
-              on_done=_done)
+        _fade(
+            self,
+            1.0,
+            0.0,
+            300,
+            20,
+            on_step=lambda a: (
+                overlay.attributes("-alpha", a) if overlay.winfo_exists() else None
+            ),
+            on_done=_done,
+        )
 
     # --------------------------------------------------------------- helpers
 
@@ -686,9 +816,9 @@ class NyaaApp(ctk.CTk):
         return key, self.categories[key]
 
     def _update_subcategories(self, category_name: str) -> None:
-        _, cat_id  = self._resolve_category(category_name)
-        subs       = get_subcategories(cat_id) or {}
-        sub_names  = list(subs.values()) or ["All"]
+        _, cat_id = self._resolve_category(category_name)
+        subs = get_subcategories(cat_id) or {}
+        sub_names = list(subs.values()) or ["All"]
         self.subcategory_dropdown.configure(values=sub_names)
         current = self.subcategory_var.get()
         self.subcategory_var.set(current if current in sub_names else sub_names[0])
@@ -730,22 +860,34 @@ class NyaaApp(ctk.CTk):
     def _sort_results(self, results: list, sort_by: str) -> list:
         reverse = not self.sort_ascending
         if sort_by.startswith("Size"):
-            return sorted(results, key=lambda r: parse_size_mib(getattr(r, "size", "")), reverse=reverse)
+            return sorted(
+                results,
+                key=lambda r: parse_size_mib(getattr(r, "size", "")),
+                reverse=reverse,
+            )
         if sort_by.startswith("Seeders"):
-            return sorted(results, key=lambda r: safe_int(getattr(r, "seeders", 0)), reverse=reverse)
+            return sorted(
+                results,
+                key=lambda r: safe_int(getattr(r, "seeders", 0)),
+                reverse=reverse,
+            )
         if sort_by.startswith("Leechers"):
-            return sorted(results, key=lambda r: safe_int(getattr(r, "leechers", 0)), reverse=reverse)
+            return sorted(
+                results,
+                key=lambda r: safe_int(getattr(r, "leechers", 0)),
+                reverse=reverse,
+            )
         return results
 
     def _do_search(self) -> None:
         # FIX #3: schedule clear on main thread, not directly from worker thread
         self.after(0, self._clear_results)
-        keyword   = self.keyword_entry.get()
-        cat_name  = self.category_var.get()
+        keyword = self.keyword_entry.get()
+        cat_name = self.category_var.get()
         _, cat_id = self._resolve_category(cat_name)
-        sub_id    = _sub_id_for_name(cat_id, self.subcategory_var.get())
+        sub_id = _sub_id_for_name(cat_id, self.subcategory_var.get())
         try:
-            limit   = int(self.limit_var.get())
+            limit = int(self.limit_var.get())
             results = search_by_category(cat_id, sub_id, keyword, limit=limit)
             if not results:
                 return
@@ -760,20 +902,26 @@ class NyaaApp(ctk.CTk):
 
     def _make_badge(self, parent, text: str, color: str) -> ctk.CTkLabel:
         return ctk.CTkLabel(
-            parent, text=text,
+            parent,
+            text=text,
             font=ctk.CTkFont(family="Segoe UI", size=11),
-            fg_color=color, corner_radius=10,
-            text_color="white", padx=8, pady=2,
+            fg_color=color,
+            corner_radius=10,
+            text_color="white",
+            padx=8,
+            pady=2,
         )
 
     def _create_result_cards(self, results: list) -> None:
-        is_dark   = ctk.get_appearance_mode() == "Dark"
+        is_dark = ctk.get_appearance_mode() == "Dark"
         # FIX #5: plain hex strings for animation; COLORS["glass"] tuple restored at end
         final_hex = "#2D2D44" if is_dark else "#FFFFFF"
-        bg_hex    = "#1A1A2E" if is_dark else "#F0F0F5"
+        bg_hex = "#1A1A2E" if is_dark else "#F0F0F5"
 
         for i, r in enumerate(results):
-            card = ctk.CTkFrame(self.results_frame, corner_radius=14, fg_color=final_hex)
+            card = ctk.CTkFrame(
+                self.results_frame, corner_radius=14, fg_color=final_hex
+            )
             card.pack(fill="x", pady=5, padx=6)
 
             top = ctk.CTkFrame(card, fg_color="transparent")
@@ -783,14 +931,19 @@ class NyaaApp(ctk.CTk):
                 top,
                 text=truncate(r.name, 120),
                 font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
-                anchor="w", wraplength=1080,
+                anchor="w",
+                wraplength=1080,
             ).pack(side="left", fill="x", expand=True)
 
             magnet = getattr(r, "magnet", "")
             ctk.CTkButton(
-                top, text="Download", width=96, height=30,
+                top,
+                text="Download",
+                width=96,
+                height=30,
                 font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-                fg_color=COLORS["secondary"], hover_color="#059669",
+                fg_color=COLORS["secondary"],
+                hover_color="#059669",
                 corner_radius=15,
                 command=lambda m=magnet, n=r.name: self._download(m, n),
             ).pack(side="right", padx=(12, 0))
@@ -798,14 +951,21 @@ class NyaaApp(ctk.CTk):
             stats = ctk.CTkFrame(card, fg_color="transparent")
             stats.pack(fill="x", padx=14, pady=(0, 10))
 
-            self._make_badge(stats, getattr(r, "size", "Unknown"), COLORS["accent"]).pack(side="left", padx=(0, 6))
-            self._make_badge(stats, f"▲ {getattr(r, 'seeders', 0)}", COLORS["secondary"]).pack(side="left", padx=(0, 6))
-            self._make_badge(stats, f"▼ {getattr(r, 'leechers', 0)}", COLORS["warning"]).pack(side="left", padx=(0, 6))
+            self._make_badge(
+                stats, getattr(r, "size", "Unknown"), COLORS["accent"]
+            ).pack(side="left", padx=(0, 6))
+            self._make_badge(
+                stats, f"▲ {getattr(r, 'seeders', 0)}", COLORS["secondary"]
+            ).pack(side="left", padx=(0, 6))
+            self._make_badge(
+                stats, f"▼ {getattr(r, 'leechers', 0)}", COLORS["warning"]
+            ).pack(side="left", padx=(0, 6))
 
             category = getattr(r, "category", "")
             if category:
                 ctk.CTkLabel(
-                    stats, text=category,
+                    stats,
+                    text=category,
                     font=ctk.CTkFont(family="Segoe UI", size=11),
                     text_color=("#888888", "#888888"),
                 ).pack(side="left", padx=(4, 0))
@@ -814,12 +974,14 @@ class NyaaApp(ctk.CTk):
             stagger = min(i, 10) * 40
             self._fade_in_card(card, bg_hex=bg_hex, final_hex=final_hex, delay=stagger)
 
-    def _fade_in_card(self, card: ctk.CTkFrame, bg_hex: str, final_hex: str, delay: int = 0) -> None:
+    def _fade_in_card(
+        self, card: ctk.CTkFrame, bg_hex: str, final_hex: str, delay: int = 0
+    ) -> None:
         # FIX #4: only change fg_color — never touch pack_configure so scrollframe stays stable
         # FIX #5: restore COLORS["glass"] tuple at end so theme switching works post-animation
-        bg_rgb    = CustomDropdown._hex_to_rgb(bg_hex)
+        bg_rgb = CustomDropdown._hex_to_rgb(bg_hex)
         final_rgb = CustomDropdown._hex_to_rgb(final_hex)
-        STEPS     = 14
+        STEPS = 14
         card.configure(fg_color=bg_hex)
 
         def _tick(step: int) -> None:
@@ -828,8 +990,10 @@ class NyaaApp(ctk.CTk):
             if step > STEPS:
                 card.configure(fg_color=COLORS["glass"])
                 return
-            t     = _ease_out(step / STEPS)
-            mixed = tuple(int(bg_rgb[i] + (final_rgb[i] - bg_rgb[i]) * t) for i in range(3))
+            t = _ease_out(step / STEPS)
+            mixed = tuple(
+                int(bg_rgb[i] + (final_rgb[i] - bg_rgb[i]) * t) for i in range(3)
+            )
             card.configure(fg_color=f"#{mixed[0]:02x}{mixed[1]:02x}{mixed[2]:02x}")
             card.after(12, lambda: _tick(step + 1))
 
@@ -855,33 +1019,41 @@ class NyaaApp(ctk.CTk):
     def _start_download(self, magnet: str, path: str, name: str) -> None:
         self.empty_label.pack_forget()
         self.download_counter += 1
-        dl_id   = self.download_counter
+        dl_id = self.download_counter
         manager = DownloadManager()
 
         # FIX #6: rounded outer card (corner_radius=14), all inner frames transparent
         # — no nested coloured boxes overlapping inside the card
-        item = ctk.CTkFrame(self.downloads_scroll, fg_color=COLORS["glass"], corner_radius=14)
+        item = ctk.CTkFrame(
+            self.downloads_scroll, fg_color=COLORS["glass"], corner_radius=14
+        )
         item.pack(fill="x", pady=4, padx=4)
 
         top = ctk.CTkFrame(item, fg_color="transparent")
         top.pack(fill="x", padx=14, pady=(10, 4))
 
         ctk.CTkLabel(
-            top, text=truncate(name, 50),
+            top,
+            text=truncate(name, 50),
             font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
             anchor="w",
         ).pack(side="left", fill="x", expand=True)
 
         stop_btn = ctk.CTkButton(
-            top, text="Stop", width=52, height=26,
+            top,
+            text="Stop",
+            width=52,
+            height=26,
             font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
-            fg_color=COLORS["danger"], hover_color="#B91C1C",
+            fg_color=COLORS["danger"],
+            hover_color="#B91C1C",
             corner_radius=13,
         )
         stop_btn.pack(side="right", padx=(8, 0))
 
         status_lbl = ctk.CTkLabel(
-            top, text="Fetching metadata...",
+            top,
+            text="Fetching metadata...",
             font=ctk.CTkFont(family="Segoe UI", size=11),
             text_color=COLORS["warning"],
         )
@@ -890,30 +1062,42 @@ class NyaaApp(ctk.CTk):
         prog_row = ctk.CTkFrame(item, fg_color="transparent")
         prog_row.pack(fill="x", padx=14, pady=(0, 10))
 
-        prog_bar = ctk.CTkProgressBar(prog_row, height=6, corner_radius=3,
-                                      progress_color=COLORS["primary"])
+        prog_bar = ctk.CTkProgressBar(
+            prog_row, height=6, corner_radius=3, progress_color=COLORS["primary"]
+        )
         prog_bar.set(0)
         prog_bar.pack(side="left", fill="x", expand=True)
 
         prog_text = ctk.CTkLabel(
-            prog_row, text="0%",
+            prog_row,
+            text="0%",
             font=ctk.CTkFont(family="Segoe UI", size=11),
-            text_color=("#888888", "#888888"), width=42,
+            text_color=("#888888", "#888888"),
+            width=42,
         )
         prog_text.pack(side="right", padx=(8, 0))
 
         self.active_downloads[dl_id] = {
-            "frame": item, "status_label": status_lbl,
-            "progress_bar": prog_bar, "progress_text": prog_text,
-            "stop_btn": stop_btn, "manager": manager,
-            "name": name, "magnet": magnet,
+            "frame": item,
+            "status_label": status_lbl,
+            "progress_bar": prog_bar,
+            "progress_text": prog_text,
+            "stop_btn": stop_btn,
+            "manager": manager,
+            "name": name,
+            "magnet": magnet,
         }
         self._update_downloads_count()
 
         def stop_download() -> None:
             manager.cancel()
             stop_btn.configure(state="disabled", text="✓")
-            self.after(0, lambda: status_lbl.configure(text="Stopping...", text_color=COLORS["danger"]))
+            self.after(
+                0,
+                lambda: status_lbl.configure(
+                    text="Stopping...", text_color=COLORS["danger"]
+                ),
+            )
 
         stop_btn.configure(command=stop_download)
 
@@ -922,29 +1106,45 @@ class NyaaApp(ctk.CTk):
                 return
             status = data.get("status")
             if status == "fetching_metadata":
-                self.after(0, lambda: status_lbl.configure(
-                    text="Fetching metadata...", text_color=COLORS["warning"]))
+                self.after(
+                    0,
+                    lambda: status_lbl.configure(
+                        text="Fetching metadata...", text_color=COLORS["warning"]
+                    ),
+                )
             elif status == "downloading":
-                pct  = data["progress"]
-                info = (f"{data['speed']:.1f} MB/s  ·  {data['peers']} peers  ·  "
-                        f"ETA {data['eta']}  ·  {data['downloaded']:.1f}/{data['total']:.1f} MB")
-                self.after(0, lambda p=pct, i=info: (
-                    prog_bar.set(p / 100),
-                    prog_text.configure(text=f"{p:.1f}%"),
-                    status_lbl.configure(text=i, text_color=COLORS["primary"]),
-                ))
+                pct = data["progress"]
+                info = (
+                    f"{data['speed']:.1f} MB/s  ·  {data['peers']} peers  ·  "
+                    f"ETA {data['eta']}  ·  {data['downloaded']:.1f}/{data['total']:.1f} MB"
+                )
+                self.after(
+                    0,
+                    lambda p=pct, i=info: (
+                        prog_bar.set(p / 100),
+                        prog_text.configure(text=f"{p:.1f}%"),
+                        status_lbl.configure(text=i, text_color=COLORS["primary"]),
+                    ),
+                )
             elif status == "complete":
-                self.after(0, lambda: (
-                    stop_btn.configure(state="disabled", text="✓"),
-                    prog_bar.set(1),
-                    prog_text.configure(text="100%"),
-                    status_lbl.configure(text="Complete", text_color=COLORS["secondary"]),
-                    self._remove_download_item(dl_id, delay=5000),
-                ))
+                self.after(
+                    0,
+                    lambda: (
+                        stop_btn.configure(state="disabled", text="✓"),
+                        prog_bar.set(1),
+                        prog_text.configure(text="100%"),
+                        status_lbl.configure(
+                            text="Complete", text_color=COLORS["secondary"]
+                        ),
+                        self._remove_download_item(dl_id, delay=5000),
+                    ),
+                )
 
         def do_download() -> None:
             try:
-                manager.download(magnet, path, timeout=600, progress_callback=update_progress)
+                manager.download(
+                    magnet, path, timeout=600, progress_callback=update_progress
+                )
             except Exception as exc:
                 error_msg = str(exc)
                 cancelled = "cancelled" in error_msg.lower()
@@ -953,14 +1153,18 @@ class NyaaApp(ctk.CTk):
                     if dl_id not in self.active_downloads:
                         return
                     if cancelled:
-                        status_lbl.configure(text="Cancelled", text_color=COLORS["danger"])
+                        status_lbl.configure(
+                            text="Cancelled", text_color=COLORS["danger"]
+                        )
                         stop_btn.configure(state="disabled", text="✓")
                     else:
                         status_lbl.configure(
                             text=f"Error: {truncate(error_msg, 40)}",
                             text_color=COLORS["danger"],
                         )
-                    self._remove_download_item(dl_id, delay=3000 if cancelled else 10000)
+                    self._remove_download_item(
+                        dl_id, delay=3000 if cancelled else 10000
+                    )
 
                 self.after(0, _handle)
 

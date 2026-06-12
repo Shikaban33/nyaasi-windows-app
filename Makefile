@@ -14,7 +14,7 @@ setup:
 build:
 	uv run python build_exe.py
 
-beautify:
+fix:
 	@echo "Installing ruff formatter..."
 	uv add --dev ruff || true
 	@echo "Formatting code..."
