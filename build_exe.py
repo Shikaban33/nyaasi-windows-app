@@ -99,16 +99,33 @@ def build():
         "--add-data=project/gui/__init__.py;project/gui",
         "--add-data=project/gui/gui.py;project/gui",
 
-        # Hidden imports
+        # Hidden imports for project modules
+        "--hidden-import=project.gui.styles",
+        "--hidden-import=project.gui.utils",
+        "--hidden-import=project.gui.types",
+        "--hidden-import=project.backend.types",
+        "--hidden-import=project.backend.mappings",
+        "--hidden-import=project.backend.category_handler",
+        "--hidden-import=project.backend.nyaasi_handler",
+        "--hidden-import=project.backend.downloader",
+        # Hidden imports for external packages
         "--hidden-import=libtorrent",
         "--hidden-import=nyaapy",
+        "--hidden-import=nyaapy.nyaasi.nyaa",
         "--hidden-import=pydantic",
         "--hidden-import=PySide6",
         "--hidden-import=requests",
         "--hidden-import=lxml",
+        "--hidden-import=urllib3",
 
-        # Collect PySide6 data
+        # Exclude PySide6 internal deployment scripts
+        "--exclude-module=PySide6.scripts.deploy_lib",
+        "--exclude-module=PySide6.scripts",
+        # Collect Qt binaries and platform plugins only
+        "--collect-binaries=PySide6",
         "--collect-data=PySide6",
+        "--collect-all=nyaapy",
+        "--collect-all=requests",
     ]
 
     # Add icon if available
