@@ -26,7 +26,10 @@ def _create_optimized_session():
     }
 
     ses = lt.session(settings)
-    ses.listen_on(6881, 6891)
+    try:
+        ses.listen_on(0, 0)
+    except Exception:
+        pass
     ses.add_dht_router("router.utorrent.com", 6881)
     ses.add_dht_router("dht.transmissionbt.com", 6881)
     ses.add_dht_router("router.bitcomet.com", 6881)
@@ -42,6 +45,7 @@ class DownloadManager:
         self._handle = None
         self._lock = threading.Lock()
         self._cleanup_done = False
+        self._torrent_removed = False
 
     def is_cancelled(self):
         """Check if download was cancelled."""
@@ -51,15 +55,21 @@ class DownloadManager:
     def cancel(self):
         """Cancel the download."""
         with self._lock:
+            self._cancelled = True
+
+    def _cleanup(self):
+        """Internal cleanup — must be called from the worker thread."""
+        with self._lock:
             if self._cleanup_done:
                 return
-            self._cancelled = True
             self._cleanup_done = True
-            if self._session and self._handle:
+            if self._session and self._handle and not self._torrent_removed:
                 try:
                     self._session.remove_torrent(self._handle)
                 except Exception:
                     pass
+            self._session = None
+            self._handle = None
 
     def _safe_handle_call(self, method_name, default=None):
         """Safely call a method on the handle, handling cancellation."""
@@ -181,6 +191,8 @@ class DownloadManager:
             try:
                 result_path = os.path.join(save_path, self._handle.name())
                 self._session.remove_torrent(self._handle)
+                with self._lock:
+                    self._torrent_removed = True
             except RuntimeError:
                 raise DownloadCancelledError("Download cancelled by user")
             return result_path
@@ -188,11 +200,11 @@ class DownloadManager:
         except DownloadCancelledError:
             raise
         except Exception as e:
-            # Clean up on any error
-            self.cancel()
             if "invalid torrent handle" in str(e).lower():
                 raise DownloadCancelledError("Download cancelled by user")
             raise
+        finally:
+            self._cleanup()
 
 
 class DownloadCancelledError(Exception):

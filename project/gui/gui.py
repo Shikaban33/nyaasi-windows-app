@@ -1,1229 +1,914 @@
 from __future__ import annotations
 
-import _tkinter
-import json
 import os
-import re
-import threading
-import tkinter as tk
-import traceback
-from tkinter import filedialog, messagebox
-from typing import Any, Callable
+import sys
+from typing import Any
 
-import customtkinter as ctk
+from PySide6.QtCore import Qt, QThread, Signal, QTimer, QSize
+from PySide6.QtWidgets import (
+    QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
+    QLineEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton,
+    QScrollArea, QSizePolicy, QSpacerItem, QStackedWidget, QVBoxLayout, QWidget,
+)
+from PySide6.QtGui import QFont
 
-try:
-    from PIL import Image, ImageGrab, ImageTk
-
-    _PIL_AVAILABLE = True
-except ImportError:
-    _PIL_AVAILABLE = False
+from project.gui.styles import COLORS, FONT_FAMILY, LIMIT_OPTIONS, SIDEBAR_W, SORT_OPTIONS, get_row_bg, get_stylesheet
+from project.gui.utils import (
+    load_settings, save_settings,
+    parse_size_mib, safe_int, truncate,
+    _name_to_key, _sub_id_for_name,
+)
 
 from project.backend.category_handler import (
-    get_categories,
-    get_categories_names,
-    get_subcategories,
+    get_categories, get_categories_names, get_subcategories,
 )
-from project.backend.downloader import DownloadManager, download_by_magnet
+from project.backend.downloader import DownloadManager
 from project.backend.nyaasi_handler import search_by_category
 
-SETTINGS_FILE = os.path.join(os.path.expanduser("~"), ".nyaatorrent_settings.json")
 
-DEFAULT_SETTINGS: dict[str, Any] = {
-    "theme": "dark",
-    "default_category": "Anime",
-    "default_subcategory": "English-translated",
-    "default_limit": "20",
-    "default_sort": "Default",
-    "sort_ascending": False,
-    "download_path": os.path.join(os.path.expanduser("~"), "Downloads"),
-}
+class SearchWorker(QThread):
+    results_ready = Signal(list)
+    error = Signal(str)
 
-_SIZE_UNITS: dict[str, float] = {
-    "b": 1 / (1024**2),
-    "kb": 1 / 1024,
-    "kib": 1 / 1024,
-    "mb": 1,
-    "mib": 1,
-    "gb": 1024,
-    "gib": 1024,
-    "tb": 1024**2,
-    "tib": 1024**2,
-}
-_SIZE_RE = re.compile(r"([\d.]+)\s*(\w+)")
+    def __init__(self, cat_id: int, sub_id: int, keyword: str, limit: int) -> None:
+        super().__init__()
+        self.cat_id = cat_id
+        self.sub_id = sub_id
+        self.keyword = keyword
+        self.limit = limit
 
-COLORS: dict[str, Any] = {
-    "primary": "#6366F1",
-    "p_hover": "#4F46E5",
-    "secondary": "#10B981",
-    "accent": "#EC4899",
-    "danger": "#EF4444",
-    "warning": "#F59E0B",
-    "glass": ("#FFFFFF", "#2D2D44"),
-}
-
-DROPDOWN_COLORS: dict[str, Any] = {
-    "primary": COLORS["primary"],
-    "primary_hover": COLORS["p_hover"],
-    "menu_bg": ("#FFFFFF", "#2D2D44"),
-    "item_hover": ("#E8E8E8", "#3D3D5C"),
-    "text": ("#000000", "#FFFFFF"),
-}
-
-BTN_H = 38
-BTN_RADIUS = BTN_H // 2
-
-SORT_OPTIONS = ["Default", "Size ↑↓", "Seeders ↑↓", "Leechers ↑↓"]
-LIMIT_OPTIONS = ["10", "20", "50", "100"]
-
-
-def _ease_out(t: float) -> float:
-    return 1 - (1 - t) ** 3
-
-
-def _fade(
-    widget,
-    start: float,
-    end: float,
-    duration_ms: int,
-    steps: int,
-    on_step: Callable[[float], None],
-    on_done: Callable[[], None] | None = None,
-) -> None:
-    interval = max(1, duration_ms // steps)
-
-    def _tick(step: int) -> None:
-        if step > steps:
-            on_step(end)
-            if on_done:
-                on_done()
-            return
-        t = step / steps
-        val = start + (end - start) * _ease_out(t)
-        on_step(val)
-        widget.after(interval, lambda: _tick(step + 1))
-
-    _tick(0)
-
-
-def load_settings() -> dict[str, Any]:
-    if os.path.exists(SETTINGS_FILE):
+    def run(self) -> None:
         try:
-            with open(SETTINGS_FILE) as fh:
-                return {**DEFAULT_SETTINGS, **json.load(fh)}
-        except Exception:
-            pass
-    return dict(DEFAULT_SETTINGS)
+            results = search_by_category(self.cat_id, self.sub_id, self.keyword, limit=self.limit)
+            self.results_ready.emit(results or [])
+        except Exception as exc:
+            self.error.emit(str(exc))
 
 
-def save_settings(settings: dict[str, Any]) -> None:
-    try:
-        with open(SETTINGS_FILE, "w") as fh:
-            json.dump(settings, fh, indent=2)
-    except Exception:
-        pass
+class DownloadWorker(QThread):
+    progress = Signal(dict)
+    finished_ok = Signal()
+    error = Signal(str)
 
+    def __init__(self, manager: DownloadManager, magnet: str, path: str) -> None:
+        super().__init__()
+        self.manager = manager
+        self.magnet = magnet
+        self.path = path
 
-def parse_size_mib(size_str: str) -> float:
-    if not size_str:
-        return 0.0
-    m = _SIZE_RE.match(str(size_str).replace("\xa0", " ").strip())
-    if m:
-        return float(m.group(1)) * _SIZE_UNITS.get(m.group(2).lower(), 1.0)
-    return 0.0
-
-
-def safe_int(value: Any) -> int:
-    try:
-        return int(value)
-    except (ValueError, TypeError):
-        return 0
-
-
-def pick(pair: tuple, dark: bool):
-    return pair[1] if dark else pair[0]
-
-
-def truncate(text: str, limit: int) -> str:
-    return text[:limit] + "..." if len(text) > limit else text
-
-
-def _name_to_key(names: dict, name: str) -> Any:
-    return next(k for k, v in names.items() if v == name)
-
-
-def _sub_id_for_name(cat_id: Any, sub_name: str) -> int:
-    subs = get_subcategories(cat_id) or {}
-    return next((sid for sid, sname in subs.items() if sname == sub_name), 1)
-
-
-class CustomDropdown(ctk.CTkFrame):
-    _OPEN: set = set()
-    _ARROW_OPEN = ["▼", "▾", "▴", "▲"]
-    _ARROW_CLOSE = ["▲", "▴", "▾", "▼"]
-
-    def __init__(
-        self,
-        master,
-        values: list[str] | None = None,
-        variable: ctk.StringVar | None = None,
-        command: Callable | None = None,
-        width: int = 140,
-        height: int = BTN_H,
-        font: ctk.CTkFont | None = None,
-        colors: dict | None = None,
-        **kwargs,
-    ) -> None:
-        super().__init__(master, fg_color="transparent", **kwargs)
-        self._values = values or []
-        self._variable = variable
-        self._command = command
-        self._width = width
-        self._height = height
-        self._font = font or ctk.CTkFont(family="Segoe UI", size=13)
-        self._colors = colors or DROPDOWN_COLORS
-        self._popup: ctk.CTkToplevel | None = None
-        self._closing = False
-        self._arrow_job = None
-        # FIX #8: always initialised so _close_popup never hits AttributeError
-        self._outside_click_id: str | None = None
-        # FIX #1: per-row state {frame_id: {"job": after_id|None, "current_rgb": tuple}}
-        self._hover_state: dict[int, dict] = {}
-
-        initial = (
-            variable.get() if variable else (self._values[0] if self._values else "")
-        )
-        self._current_label = initial
-
-        self.button = ctk.CTkButton(
-            self,
-            text=self._label(initial, False),
-            width=width,
-            height=height,
-            font=self._font,
-            corner_radius=height // 2,
-            fg_color=self._colors["primary"],
-            hover_color=self._colors["primary_hover"],
-            command=self._toggle_popup,
-        )
-        self.button.pack()
-
-        if variable:
-            variable.trace_add("write", self._on_var_change)
-
-    @staticmethod
-    def _label(text: str, open_state: bool) -> str:
-        return f"{text}  {'▲' if open_state else '▼'}"
-
-    def _on_var_change(self, *_) -> None:
+    def run(self) -> None:
         try:
-            self.button.configure(
-                text=self._label(self._variable.get(), self._is_open())
+            self.manager.download(
+                self.magnet, self.path, timeout=600, progress_callback=self._on_progress
             )
-            self._current_label = self._variable.get()
-        except Exception:
-            pass
+            self.finished_ok.emit()
+        except Exception as exc:
+            self.error.emit(str(exc))
 
-    def _animate_arrow(self, frames: list[str], step: int = 0) -> None:
-        if self._arrow_job is not None:
-            try:
-                self.button.after_cancel(self._arrow_job)
-            except Exception:
-                pass
-            self._arrow_job = None
-        if step >= len(frames):
-            return
+    def _on_progress(self, data: dict) -> None:
+        self.progress.emit(data)
+
+
+class DeleteWorker(QThread):
+    delete_finished = Signal(bool, str)
+
+    def __init__(self, target: str) -> None:
+        super().__init__()
+        self.target = target
+
+    def run(self) -> None:
         try:
-            self.button.configure(text=f"{self._current_label}  {frames[step]}")
-        except Exception:
-            return
-        if step < len(frames) - 1:
-            self._arrow_job = self.button.after(
-                40, lambda: self._animate_arrow(frames, step + 1)
-            )
-
-    @staticmethod
-    def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
-        h = hex_color.lstrip("#")
-        return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
-
-    @staticmethod
-    def _lerp_rgb(a: tuple, b: tuple, t: float) -> str:
-        r, g, b_ = (int(a[i] + (b[i] - a[i]) * t) for i in range(3))
-        return f"#{r:02x}{g:02x}{b_:02x}"
-
-    def _bind_hover_animation(
-        self, frame: ctk.CTkFrame, hover_hex: str, lbl: ctk.CTkLabel
-    ) -> None:
-        # FIX #1: track current_rgb per frame so Leave always starts from actual
-        # current colour, not the original normal_rgb captured at bind-time.
-        is_dark = ctk.get_appearance_mode() == "Dark"
-        normal_rgb = (45, 45, 68) if is_dark else (232, 232, 232)
-        hover_rgb = self._hex_to_rgb(hover_hex.lstrip("#"))
-        fid = id(frame)
-        self._hover_state[fid] = {"job": None, "current_rgb": normal_rgb}
-
-        def _cancel() -> None:
-            job = self._hover_state[fid]["job"]
-            if job is not None:
-                try:
-                    frame.after_cancel(job)
-                except Exception:
-                    pass
-                self._hover_state[fid]["job"] = None
-
-        def _animate(target_rgb: tuple, final_hex: str, step: int) -> None:
-            if not frame.winfo_exists():
-                return
-            start_rgb = self._hover_state[fid]["current_rgb"]
-            if step > 10:
-                self._hover_state[fid]["current_rgb"] = target_rgb
-                frame.configure(fg_color=final_hex)
-                self._hover_state[fid]["job"] = None
-                return
-            t = _ease_out(step / 10)
-            mixed = tuple(
-                int(start_rgb[i] + (target_rgb[i] - start_rgb[i]) * t) for i in range(3)
-            )
-            color = f"#{mixed[0]:02x}{mixed[1]:02x}{mixed[2]:02x}"
-            self._hover_state[fid]["current_rgb"] = mixed
-            frame.configure(fg_color=color)
-            self._hover_state[fid]["job"] = frame.after(
-                10, lambda: _animate(target_rgb, final_hex, step + 1)
-            )
-
-        def _on_enter(_=None) -> None:
-            _cancel()
-            _animate(hover_rgb, hover_hex, 0)
-
-        def _on_leave(_=None) -> None:
-            _cancel()
-            _animate(normal_rgb, "transparent", 0)
-
-        frame.bind("<Enter>", _on_enter)
-        frame.bind("<Leave>", _on_leave)
-        lbl.bind("<Enter>", _on_enter)
-        lbl.bind("<Leave>", _on_leave)
-
-    def _is_open(self) -> bool:
-        return (
-            self._popup is not None and self._popup.winfo_exists() and not self._closing
-        )
-
-    def _toggle_popup(self) -> None:
-        if self._is_open():
-            self._close_popup()
-        elif not self._closing:
-            self._open_popup()
-
-    def _open_popup(self) -> None:
-        for dd in list(self._OPEN):
-            if dd is not self:
-                dd._close_popup()
-        self._OPEN.add(self)
-
-        self._closing = False
-        self._animate_arrow(self._ARROW_OPEN)
-
-        is_dark = ctk.get_appearance_mode() == "Dark"
-        bg = pick(self._colors["menu_bg"], is_dark)
-        text_c = pick(self._colors["text"], is_dark)
-        hover_c = pick(self._colors["item_hover"], is_dark)
-
-        x = self.winfo_rootx()
-        y = self.winfo_rooty() + self._height + 4
-
-        popup = ctk.CTkToplevel(self)
-        popup.overrideredirect(True)
-        popup.attributes("-topmost", True)
-        popup.configure(fg_color=bg)
-        popup.attributes("-alpha", 0.0)
-        self._popup = popup
-
-        container = ctk.CTkFrame(
-            popup,
-            fg_color=bg,
-            corner_radius=12,
-            border_width=1,
-            border_color=("#D1D5DB", "#3D3D5C"),
-        )
-        container.pack(fill="both", expand=True, padx=3, pady=3)
-
-        for value in self._values:
-            # FIX #7: full pill radius — rows are rounded, not flat rectangles
-            row = ctk.CTkFrame(
-                container, fg_color="transparent", corner_radius=BTN_RADIUS, height=34
-            )
-            row.pack(fill="x", padx=6, pady=2)
-            row.pack_propagate(False)
-
-            lbl = ctk.CTkLabel(
-                row,
-                text=value,
-                font=ctk.CTkFont(family="Segoe UI", size=13),
-                text_color=text_c,
-                fg_color="transparent",
-                anchor="w",
-            )
-            lbl.pack(fill="both", expand=True, padx=14)
-
-            self._bind_hover_animation(row, hover_c, lbl)
-            for widget in (row, lbl):
-                widget.bind("<Button-1>", lambda _, v=value: self._select(v))
-
-        popup_w = self._width + 24
-        popup_h = len(self._values) * 38 + 16
-        popup.geometry(f"{popup_w}x{popup_h}+{x}+{y}")
-
-        _fade(
-            popup,
-            0.0,
-            1.0,
-            150,
-            15,
-            on_step=lambda a: (
-                popup.attributes("-alpha", a) if popup.winfo_exists() else None
-            ),
-        )
-
-        # FIX #2: store binding id so it can be cleanly unbound on close
-        root = self.winfo_toplevel()
-        self._outside_click_id = root.bind(
-            "<ButtonPress>", self._on_outside_press, add="+"
-        )
-
-    def _on_outside_press(self, event) -> None:
-        if not self._is_open():
-            return
-        popup = self._popup
-        px, py = popup.winfo_rootx(), popup.winfo_rooty()
-        pw, ph = popup.winfo_width(), popup.winfo_height()
-        bx, by = self.button.winfo_rootx(), self.button.winfo_rooty()
-        bw, bh = self.button.winfo_width(), self.button.winfo_height()
-        in_popup = px <= event.x_root <= px + pw and py <= event.y_root <= py + ph
-        on_button = bx <= event.x_root <= bx + bw and by <= event.y_root <= by + bh
-        if not in_popup and not on_button:
-            self._close_popup()
-
-    def _close_popup(self) -> None:
-        if self._closing:
-            return
-        self._closing = True
-        self._animate_arrow(self._ARROW_CLOSE)
-
-        # FIX #8: _outside_click_id is always initialised in __init__ — no AttributeError
-        if self._outside_click_id is not None:
-            try:
-                self.winfo_toplevel().unbind("<ButtonPress>", self._outside_click_id)
-            except Exception:
-                pass
-            self._outside_click_id = None
-
-        popup = self._popup
-
-        def _destroy() -> None:
-            self._OPEN.discard(self)
-            self._hover_state.clear()
-            if popup is not None:
-                try:
-                    popup.destroy()
-                except Exception:
-                    pass
-            self._popup = None
-            self._closing = False
-
-        if popup and popup.winfo_exists():
-            _fade(
-                popup,
-                1.0,
-                0.0,
-                120,
-                12,
-                on_step=lambda a: (
-                    popup.attributes("-alpha", a) if popup.winfo_exists() else None
-                ),
-                on_done=lambda: self.after(10, _destroy),
-            )
-        else:
-            self.after(10, _destroy)
-
-    def _select(self, value: str) -> None:
-        if self._variable:
-            self._variable.set(value)
-        self._current_label = value
-        self.button.configure(text=self._label(value, False))
-        self._close_popup()
-        if self._command:
-            self._command(value)
-
-    def configure(self, **kwargs) -> None:
-        self._values = kwargs.pop("values", self._values)
-        self._colors = kwargs.pop("colors", self._colors)
-        if kwargs:
-            super().configure(**kwargs)
-
-    def get(self) -> str:
-        return self._variable.get() if self._variable else self._current_label
-
-    def set(self, value: str) -> None:
-        self._current_label = value
-        if self._variable:
-            self._variable.set(value)
-        else:
-            self.button.configure(text=self._label(value, False))
-
-    def update_colors(self, colors: dict) -> None:
-        self._colors = colors
+            if os.path.isdir(self.target):
+                import shutil
+                shutil.rmtree(self.target)
+                self.delete_finished.emit(True, "")
+            elif os.path.isfile(self.target):
+                os.remove(self.target)
+                self.delete_finished.emit(True, "")
+            else:
+                self.delete_finished.emit(False, "not_found")
+        except Exception as exc:
+            self.delete_finished.emit(False, str(exc))
 
 
-class NyaaApp(ctk.CTk):
+class NyaaApp(QMainWindow):
+
     def __init__(self) -> None:
         super().__init__()
         self.settings = load_settings()
-
-        self.title("NyaaTorrent")
-        self.geometry("1400x900")
-        self.minsize(1000, 700)
-        self.configure(fg_color=("#F0F0F5", "#1A1A2E"))
-        ctk.set_appearance_mode(self.settings["theme"])
-        ctk.set_default_color_theme("dark-blue")
-
-        self.font_title = ctk.CTkFont(family="Segoe UI", size=22, weight="bold")
-        self.font_section = ctk.CTkFont(family="Segoe UI", size=14, weight="bold")
-        self.font_body = ctk.CTkFont(family="Segoe UI", size=13)
-        self.font_btn = ctk.CTkFont(family="Segoe UI", size=13, weight="bold")
-        self.font_label = ctk.CTkFont(family="Segoe UI", size=11)
-
+        self._dark = self.settings["theme"] == "dark"
         self.active_downloads: dict[int, dict[str, Any]] = {}
+        self._pending_magnet: set[str] = set()
+        self._workers: set[QThread] = set()
         self.download_counter = 0
-        self.result_widgets: list[ctk.CTkFrame] = []
+        self.result_widgets: list[QWidget] = []
+        self._last_results: list = []
         self.sort_ascending = self.settings["sort_ascending"]
-        self._theme_transitioning = False
-
         self.categories = get_categories()
         self.category_names = get_categories_names()
 
-        self._configure_grid()
-        self._build_header()
-        self._build_controls()
-        self._build_results_header()
-        self._build_results_frame()
-        self._build_downloads_panel()
-        self._build_bottom_bar()
+        self.setWindowTitle("NyaaTorrent")
+        self.resize(1400, 900)
+        self.setMinimumSize(1000, 700)
 
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        central = QWidget()
+        self.setCentralWidget(central)
+        main_layout = QHBoxLayout(central)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
 
-    def _configure_grid(self) -> None:
-        self.grid_columnconfigure(0, weight=1)
-        for row, weight in enumerate([0, 0, 0, 1, 0, 0]):
-            self.grid_rowconfigure(row, weight=weight)
+        self._build_sidebar()
+        main_layout.addWidget(self.sidebar)
 
-    def _build_header(self) -> None:
-        frame = ctk.CTkFrame(
-            self, fg_color=COLORS["glass"], corner_radius=16, border_width=0
+        self._build_content()
+        main_layout.addWidget(self.content_area, stretch=1)
+
+        self._apply_theme()
+        self._navigate_to(0)
+
+    def _build_sidebar(self) -> None:
+        self.sidebar = QWidget()
+        self.sidebar.setFixedWidth(SIDEBAR_W)
+        layout = QVBoxLayout(self.sidebar)
+        layout.setContentsMargins(0, 16, 0, 16)
+        layout.setSpacing(4)
+
+        title = QLabel("NyaaTorrent")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        font = QFont(FONT_FAMILY, 16, QFont.Weight.Bold)
+        title.setFont(font)
+        layout.addWidget(title)
+
+        layout.addSpacing(24)
+
+        self.nav_buttons: list[QPushButton] = []
+        for idx, label in enumerate(["Main", "Downloads"]):
+            btn = QPushButton(label)
+            btn.setFlat(True)
+            btn.setFixedHeight(42)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            font = QFont(FONT_FAMILY, 12)
+            btn.setFont(font)
+            btn.setProperty("nav_index", idx)
+            btn.clicked.connect(lambda _checked, i=idx: self._navigate_to(i))
+            self.nav_buttons.append(btn)
+            layout.addWidget(btn)
+
+        layout.addStretch()
+
+        self.theme_btn = QPushButton("Dark mode" if self._dark else "Light mode")
+        self.theme_btn.setFlat(True)
+        self.theme_btn.setFixedHeight(36)
+        self.theme_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.theme_btn.clicked.connect(self._toggle_theme)
+        layout.addWidget(self.theme_btn, alignment=Qt.AlignmentFlag.AlignCenter)
+
+    def _navigate_to(self, index: int) -> None:
+        self.stacked.setCurrentIndex(index)
+        for i, btn in enumerate(self.nav_buttons):
+            btn.setProperty("active", i == index)
+        self._apply_nav_styles()
+        if index == 1:
+            self._refresh_downloads_badge()
+
+    def _refresh_downloads_badge(self) -> None:
+        count = sum(1 for dl in self.active_downloads.values() if not dl.get("completed"))
+        text = "Downloads" if count == 0 else f"Downloads  ({count})"
+        self.nav_buttons[1].setText(text)
+
+    def _build_content(self) -> None:
+        self.content_area = QWidget()
+        layout = QVBoxLayout(self.content_area)
+        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setSpacing(12)
+
+        self.stacked = QStackedWidget()
+        self._build_main_page()
+        self._build_downloads_page()
+        layout.addWidget(self.stacked)
+
+    def _build_main_page(self) -> None:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+
+        ctrl = QFrame()
+        ctrl.setObjectName("card")
+        ctrl_layout = QHBoxLayout(ctrl)
+        ctrl_layout.setContentsMargins(16, 12, 16, 12)
+        ctrl_layout.setSpacing(8)
+
+        self.keyword_entry = QLineEdit()
+        self.keyword_entry.setPlaceholderText("Search anime, movies, music...")
+        self.keyword_entry.returnPressed.connect(self._search)
+        ctrl_layout.addWidget(self.keyword_entry, stretch=1)
+
+        self.category_box = QComboBox()
+        self.category_box.addItems(list(self.category_names.values()))
+        self.category_box.setCurrentText(self.settings["default_category"])
+        self.category_box.currentTextChanged.connect(self._update_subcategories)
+        self.category_box.setFixedHeight(36)
+        ctrl_layout.addWidget(self.category_box)
+
+        self.subcategory_box = QComboBox()
+        self.subcategory_box.addItem("All")
+        self.subcategory_box.setCurrentText(self.settings["default_subcategory"])
+        self.subcategory_box.currentTextChanged.connect(self._on_subcategory_change)
+        self.subcategory_box.setFixedHeight(36)
+        ctrl_layout.addWidget(self.subcategory_box)
+        self._update_subcategories(self.settings["default_category"], self.settings.get("default_subcategory", ""))
+
+        search_btn = QPushButton("Search")
+        search_btn.setFixedHeight(36)
+        search_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        search_btn.clicked.connect(self._search)
+        ctrl_layout.addWidget(search_btn)
+
+        self.limit_box = QComboBox()
+        self.limit_box.addItems(LIMIT_OPTIONS)
+        self.limit_box.setCurrentText(self.settings["default_limit"])
+        self.limit_box.currentTextChanged.connect(self._on_limit_change)
+        self.limit_box.setFixedHeight(36)
+        self.limit_box.setFixedWidth(70)
+        ctrl_layout.addWidget(self.limit_box)
+
+        self.sort_box = QComboBox()
+        self.sort_box.addItems(SORT_OPTIONS)
+        self.sort_box.setCurrentText(self.settings["default_sort"])
+        self.sort_box.currentTextChanged.connect(self._on_sort_change)
+        self.sort_box.setFixedHeight(36)
+        ctrl_layout.addWidget(self.sort_box)
+
+        self.sort_dir_btn = QPushButton("▼")
+        self.sort_dir_btn.setFixedSize(36, 36)
+        self.sort_dir_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sort_dir_btn.clicked.connect(self._toggle_sort_direction)
+        ctrl_layout.addWidget(self.sort_dir_btn)
+
+        layout.addWidget(ctrl)
+
+        header = QHBoxLayout()
+        self.results_label = QLabel("Search Results")
+        self.results_label.setFont(QFont(FONT_FAMILY, 14, QFont.Weight.Bold))
+        header.addWidget(self.results_label)
+        self.results_count = QLabel("")
+        self.results_count.setFont(QFont(FONT_FAMILY, 11))
+        header.addWidget(self.results_count)
+        header.addStretch()
+        layout.addLayout(header)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+        self.results_container = QWidget()
+        self.results_layout = QVBoxLayout(self.results_container)
+        self.results_layout.setContentsMargins(0, 0, 0, 0)
+        self.results_layout.setSpacing(8)
+        self.results_layout.addStretch()
+        scroll.setWidget(self.results_container)
+        layout.addWidget(scroll, stretch=1)
+
+        self.stacked.addWidget(page)
+
+    def _build_downloads_page(self) -> None:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+
+        header = QHBoxLayout()
+        title = QLabel("Downloads")
+        title.setFont(QFont(FONT_FAMILY, 16, QFont.Weight.Bold))
+        header.addWidget(title)
+
+        self.downloads_page_count = QLabel("(0)")
+        self.downloads_page_count.setFont(QFont(FONT_FAMILY, 12))
+        header.addWidget(self.downloads_page_count)
+        header.addStretch()
+        layout.addLayout(header)
+
+        # Save to path
+        path_bar = QHBoxLayout()
+        path_bar.setSpacing(8)
+        path_bar.addWidget(QLabel("Save to"))
+        self.path_entry = QLineEdit()
+        self.path_entry.setText(self.settings.get("download_path", os.path.join(os.path.expanduser("~"), "Downloads")))
+        self.path_entry.editingFinished.connect(self._save_path)
+        path_bar.addWidget(self.path_entry, stretch=1)
+        browse_btn = QPushButton("Browse")
+        browse_btn.setFixedHeight(36)
+        browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        browse_btn.clicked.connect(self._browse)
+        path_bar.addWidget(browse_btn)
+
+        refresh_btn = QPushButton("Refresh")
+        refresh_btn.setFixedHeight(36)
+        refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        refresh_btn.clicked.connect(self._refresh_downloads_scan)
+        path_bar.addWidget(refresh_btn)
+        layout.addLayout(path_bar)
+
+        self.downloads_scroll = QScrollArea()
+        self.downloads_scroll.setWidgetResizable(True)
+        self.downloads_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.downloads_scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+        self.downloads_container = QWidget()
+        self.downloads_layout = QVBoxLayout(self.downloads_container)
+        self.downloads_layout.setContentsMargins(0, 0, 0, 0)
+        self.downloads_layout.setSpacing(0)
+        self.downloads_layout.addStretch()
+        self.downloads_scroll.setWidget(self.downloads_container)
+        layout.addWidget(self.downloads_scroll, stretch=1)
+
+        self.stacked.addWidget(page)
+        self._scan_existing_downloads()
+
+    def _scan_existing_downloads(self) -> None:
+        path = self.path_entry.text().strip()
+        if not path or not os.path.isdir(path):
+            return
+        try:
+            entries = sorted(os.listdir(path))
+        except Exception:
+            return
+        for entry in entries:
+            if entry.startswith("."):
+                continue
+            self._add_existing_row(entry)
+        self._update_downloads_count()
+
+    def _add_existing_row(self, name: str) -> None:
+        row = QFrame()
+        row.setFixedHeight(68)
+        row.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        bg = COLORS["row_dark"] if self._dark else COLORS["row_light"]
+        row.setStyleSheet(f"background-color: {bg}; border-radius: 8px;")
+
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(14, 8, 14, 8)
+        layout.setSpacing(10)
+
+        icon = QLabel("FILE")
+        icon_bg = "#2A2A3C" if self._dark else "#E2E2E8"
+        icon.setStyleSheet(f"font-size: 12px; color: #8888A0; background: {icon_bg}; border-radius: 4px;")
+        icon.setFixedSize(40, 40)
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(icon)
+
+        info = QVBoxLayout()
+        info.setSpacing(2)
+        title = QLabel(truncate(name, 60))
+        title.setFont(QFont(FONT_FAMILY, 14, QFont.Weight.Bold))
+        title.setStyleSheet("background: transparent;")
+        info.addWidget(title)
+
+        meta = QLabel("Complete")
+        meta.setStyleSheet(f"color: {COLORS['secondary']}; font-size: 13px; background: transparent;")
+        info.addWidget(meta)
+        layout.addLayout(info, stretch=1)
+
+        prog_bar = QProgressBar()
+        prog_bar.setRange(0, 1000)
+        prog_bar.setValue(1000)
+        prog_bar.setTextVisible(False)
+        prog_bar.setFixedSize(180, 8)
+        prog_box = QVBoxLayout()
+        prog_box.setSpacing(2)
+        prog_box.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        prog_box.addWidget(prog_bar)
+
+        pct_lbl = QLabel("100%")
+        pct_lbl.setStyleSheet("color: #8888A0; font-size: 13px; background: transparent;")
+        pct_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
+        prog_box.addWidget(pct_lbl)
+        layout.addLayout(prog_box)
+
+        del_btn = QPushButton("Delete")
+        del_btn.setFixedSize(80, 32)
+        del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        del_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {COLORS['danger']}; color: white; border-radius: 6px; font-size: 11px; padding: 2px 8px; }}"
+            f"QPushButton:hover {{ background-color: {COLORS['d_hover']}; }}"
         )
-        frame.grid(row=0, column=0, pady=(16, 8), padx=20, sticky="ew")
-        ctk.CTkLabel(
-            frame,
-            text="⚡ NyaaTorrent",
-            font=self.font_title,
-            text_color=COLORS["primary"],
-        ).pack(side="left", padx=20, pady=12)
-        ctk.CTkLabel(
-            frame,
-            text="Anime Torrent Search",
-            font=self.font_label,
-            text_color=("#888888", "#888888"),
-        ).pack(side="left", padx=(0, 16), pady=(14, 0))
+        del_btn.clicked.connect(lambda _checked, n=name, f=row: self._delete_download(n, f))
+        layout.addWidget(del_btn)
 
-    def _build_controls(self) -> None:
-        frame = ctk.CTkFrame(
-            self, fg_color=COLORS["glass"], corner_radius=16, border_width=0
-        )
-        frame.grid(row=1, column=0, pady=8, padx=20, sticky="ew")
+        self.downloads_layout.insertWidget(self.downloads_layout.count() - 1, row)
 
-        inner = ctk.CTkFrame(frame, fg_color="transparent")
-        inner.pack(fill="x", padx=16, pady=12)
+    def _apply_theme(self) -> None:
+        self.setStyleSheet(get_stylesheet(self._dark))
+        sidebar_bg = COLORS["sidebar_dark"] if self._dark else COLORS["sidebar_light"]
+        muted = COLORS["muted_dark"] if self._dark else COLORS["muted_light"]
+        self.sidebar.setStyleSheet(f"background-color: {sidebar_bg};")
+        self.theme_btn.setStyleSheet(f"color: {muted}; background: transparent;")
+        self._refresh_downloads_theme()
 
-        self.keyword_entry = ctk.CTkEntry(
-            inner,
-            placeholder_text="Search anime, movies, music...",
-            height=BTN_H,
-            font=self.font_body,
-            corner_radius=BTN_RADIUS,
-            border_width=1,
-            border_color=("#D1D5DB", "#3D3D5C"),
-        )
-        self.keyword_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
-        self.keyword_entry.bind("<Return>", lambda _: self._search())
+    def _refresh_downloads_theme(self) -> None:
+        bg = COLORS["row_dark"] if self._dark else COLORS["row_light"]
+        icon_bg = "#2A2A3C" if self._dark else "#E2E2E8"
+        for i in range(self.downloads_layout.count()):
+            item = self.downloads_layout.itemAt(i)
+            if not item or not item.widget():
+                continue
+            row = item.widget()
+            row.setStyleSheet(f"background-color: {bg}; border-radius: 8px;")
+            # Update icon background
+            for child in row.findChildren(QLabel):
+                if child.text() == "FILE":
+                    child.setStyleSheet(
+                        f"font-size: 10px; color: #8888A0; background: {icon_bg}; border-radius: 4px;"
+                    )
 
-        self.category_var = ctk.StringVar(value=self.settings["default_category"])
-        self.category_dropdown = CustomDropdown(
-            inner,
-            values=list(self.category_names.values()),
-            variable=self.category_var,
-            command=self._update_subcategories,
-            width=130,
-            height=BTN_H,
-            font=self.font_body,
-            colors=DROPDOWN_COLORS,
-        )
-        self.category_dropdown.pack(side="left", padx=4)
-
-        self.subcategory_var = ctk.StringVar(value=self.settings["default_subcategory"])
-        self.subcategory_dropdown = CustomDropdown(
-            inner,
-            values=["All"],
-            variable=self.subcategory_var,
-            width=160,
-            height=BTN_H,
-            font=self.font_body,
-            colors=DROPDOWN_COLORS,
-        )
-        self.subcategory_dropdown.pack(side="left", padx=4)
-        self._update_subcategories(self.settings["default_category"])
-
-        ctk.CTkButton(
-            inner,
-            text="Search",
-            command=self._search,
-            width=100,
-            height=BTN_H,
-            font=self.font_btn,
-            fg_color=COLORS["primary"],
-            hover_color=COLORS["p_hover"],
-            corner_radius=BTN_RADIUS,
-        ).pack(side="left", padx=(8, 0))
-
-        self.limit_var = ctk.StringVar(value=self.settings["default_limit"])
-        CustomDropdown(
-            inner,
-            values=LIMIT_OPTIONS,
-            variable=self.limit_var,
-            width=72,
-            height=BTN_H,
-            font=self.font_body,
-            command=self._on_limit_change,
-            colors=DROPDOWN_COLORS,
-        ).pack(side="left", padx=(12, 4))
-
-        self.sort_var = ctk.StringVar(value=self.settings["default_sort"])
-        CustomDropdown(
-            inner,
-            values=SORT_OPTIONS,
-            variable=self.sort_var,
-            width=130,
-            height=BTN_H,
-            font=self.font_body,
-            command=self._on_sort_change,
-            colors=DROPDOWN_COLORS,
-        ).pack(side="left", padx=4)
-
-        self.sort_dir_btn = ctk.CTkButton(
-            inner,
-            text="▼",
-            width=BTN_H,
-            height=BTN_H,
-            font=self.font_body,
-            corner_radius=BTN_RADIUS,
-            fg_color=("#E5E7EB", "#374151"),
-            hover_color=("#D1D5DB", "#4B5563"),
-            command=self._toggle_sort_direction,
-        )
-        self.sort_dir_btn.pack(side="left", padx=4)
-
-        self.theme_btn = ctk.CTkButton(
-            inner,
-            text="☀" if self.settings["theme"] == "dark" else "☾",
-            width=BTN_H,
-            height=BTN_H,
-            font=ctk.CTkFont(size=15),
-            corner_radius=BTN_RADIUS,
-            fg_color=COLORS["accent"],
-            hover_color="#DB2777",
-            command=self._toggle_theme,
-        )
-        self.theme_btn.pack(side="left", padx=4)
-
-    def _build_results_header(self) -> None:
-        frame = ctk.CTkFrame(self, fg_color="transparent")
-        frame.grid(row=2, column=0, pady=(8, 2), padx=20, sticky="ew")
-        ctk.CTkLabel(frame, text="Search Results", font=self.font_section).pack(
-            side="left"
-        )
-        self.results_count = ctk.CTkLabel(
-            frame,
-            text="",
-            font=self.font_label,
-            text_color=("#888888", "#888888"),
-        )
-        self.results_count.pack(side="left", padx=(8, 0))
-
-    def _build_results_frame(self) -> None:
-        self.results_frame = ctk.CTkScrollableFrame(self, corner_radius=12)
-        self.results_frame.grid(row=3, column=0, pady=(4, 8), padx=20, sticky="nsew")
-
-    def _build_downloads_panel(self) -> None:
-        panel = ctk.CTkFrame(self, fg_color=COLORS["glass"], corner_radius=16)
-        panel.grid(row=4, column=0, pady=(0, 8), padx=20, sticky="ew")
-        self.downloads_frame = panel
-
-        header = ctk.CTkFrame(panel, fg_color="transparent")
-        header.pack(fill="x", padx=16, pady=(10, 4))
-        ctk.CTkLabel(
-            header,
-            text="Active Downloads",
-            font=self.font_section,
-            text_color=COLORS["primary"],
-        ).pack(side="left")
-        self.downloads_count = ctk.CTkLabel(
-            header,
-            text="(0)",
-            font=self.font_label,
-            text_color=("#888888", "#888888"),
-        )
-        self.downloads_count.pack(side="left", padx=(8, 0))
-
-        self.downloads_scroll = ctk.CTkScrollableFrame(
-            panel, height=120, corner_radius=8, fg_color="transparent"
-        )
-        self.downloads_scroll.pack(fill="x", padx=10, pady=(0, 10), expand=True)
-
-        self.empty_label = ctk.CTkLabel(
-            self.downloads_scroll,
-            text="No active downloads",
-            font=self.font_label,
-            text_color=("#888888", "#888888"),
-        )
-        self.empty_label.pack(pady=16)
-
-    def _build_bottom_bar(self) -> None:
-        frame = ctk.CTkFrame(
-            self, fg_color=COLORS["glass"], corner_radius=16, border_width=0
-        )
-        frame.grid(row=5, column=0, pady=(0, 16), padx=20, sticky="ew")
-
-        inner = ctk.CTkFrame(frame, fg_color="transparent")
-        inner.pack(fill="x", padx=16, pady=10)
-
-        ctk.CTkLabel(
-            inner,
-            text="Save to",
-            font=self.font_body,
-            text_color=("#444444", "#AAAAAA"),
-        ).pack(side="left", padx=(0, 10))
-
-        self.path_entry = ctk.CTkEntry(
-            inner,
-            placeholder_text="Choose download folder...",
-            height=BTN_H,
-            font=self.font_body,
-            corner_radius=BTN_RADIUS,
-            border_width=1,
-            border_color=("#D1D5DB", "#3D3D5C"),
-        )
-        self.path_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
-        self.path_entry.insert(0, self.settings["download_path"])
-        self.path_entry.bind("<FocusOut>", lambda _: self._save_path())
-
-        ctk.CTkButton(
-            inner,
-            text="Browse",
-            command=self._browse,
-            width=90,
-            height=BTN_H,
-            font=self.font_btn,
-            fg_color=("#6B7280", "#4B5563"),
-            hover_color=("#4B5563", "#6B7280"),
-            corner_radius=BTN_RADIUS,
-        ).pack(side="left")
-
-    # ------------------------------------------------------------------ theme
+    def _apply_nav_styles(self) -> None:
+        for btn in self.nav_buttons:
+            btn.setStyleSheet("")
+        self.style().unpolish(self)
+        self.style().polish(self)
 
     def _toggle_theme(self) -> None:
-        if self._theme_transitioning:
-            return
-        self._theme_transitioning = True
-        current = ctk.get_appearance_mode()
-        new_mode = "light" if current == "Dark" else "dark"
-        if _PIL_AVAILABLE:
-            self._theme_crossfade(new_mode)
-        else:
-            self._theme_instant(new_mode)
-
-    def _theme_instant(self, new_mode: str) -> None:
-        geo = self.wm_geometry()
-        ctk.set_appearance_mode(new_mode)
-        self.theme_btn.configure(text="☀" if new_mode == "dark" else "☾")
-        self.settings["theme"] = new_mode
+        self._dark = not self._dark
+        self.settings["theme"] = "dark" if self._dark else "light"
+        self.theme_btn.setText("Dark mode" if self._dark else "Light mode")
+        self._apply_theme()
+        self._apply_nav_styles()
         save_settings(self.settings)
-        self.after(1, lambda: self.wm_geometry(geo))
-        self._theme_transitioning = False
-
-    def _theme_crossfade(self, new_mode: str) -> None:
-        self.update_idletasks()
-        geo = self.wm_geometry()
-        x, y = self.winfo_rootx(), self.winfo_rooty()
-        w, h = self.winfo_width(), self.winfo_height()
-        try:
-            shot = ImageGrab.grab(bbox=(x, y, x + w, y + h))
-        except Exception:
-            self._theme_instant(new_mode)
-            return
-
-        ctk.set_appearance_mode(new_mode)
-        self.theme_btn.configure(text="☀" if new_mode == "dark" else "☾")
-        self.settings["theme"] = new_mode
-        save_settings(self.settings)
-        self.after(1, lambda: self.wm_geometry(geo))
-        self.update_idletasks()
-
-        overlay = tk.Toplevel(self)
-        overlay.overrideredirect(True)
-        overlay.attributes("-topmost", True)
-        overlay.geometry(f"{w}x{h}+{x}+{y}")
-        overlay.attributes("-alpha", 1.0)
-
-        tk_img = ImageTk.PhotoImage(shot)
-        canvas = tk.Canvas(overlay, width=w, height=h, highlightthickness=0, bd=0)
-        canvas.pack()
-        canvas.create_image(0, 0, anchor="nw", image=tk_img)
-        canvas.image = tk_img
-
-        def _done() -> None:
-            try:
-                overlay.destroy()
-            except Exception:
-                pass
-            self._theme_transitioning = False
-
-        _fade(
-            self,
-            1.0,
-            0.0,
-            300,
-            20,
-            on_step=lambda a: (
-                overlay.attributes("-alpha", a) if overlay.winfo_exists() else None
-            ),
-            on_done=_done,
-        )
-
-    # --------------------------------------------------------------- helpers
 
     def _resolve_category(self, cat_name: str) -> tuple[Any, Any]:
         key = _name_to_key(self.category_names, cat_name)
         return key, self.categories[key]
 
-    def _update_subcategories(self, category_name: str) -> None:
+    def _update_subcategories(self, category_name: str, preferred_sub: str = "") -> None:
         _, cat_id = self._resolve_category(category_name)
         subs = get_subcategories(cat_id) or {}
         sub_names = list(subs.values()) or ["All"]
-        self.subcategory_dropdown.configure(values=sub_names)
-        current = self.subcategory_var.get()
-        self.subcategory_var.set(current if current in sub_names else sub_names[0])
+        self.subcategory_box.blockSignals(True)
+        self.subcategory_box.clear()
+        self.subcategory_box.addItems(sub_names)
+        target = preferred_sub or self.subcategory_box.currentText()
+        self.subcategory_box.setCurrentText(target if target in sub_names else sub_names[0])
+        self.subcategory_box.blockSignals(False)
         self.settings.update(
             default_category=category_name,
-            default_subcategory=self.subcategory_var.get(),
+            default_subcategory=self.subcategory_box.currentText(),
         )
         save_settings(self.settings)
 
-    def _on_limit_change(self, _value: str) -> None:
-        self.settings["default_limit"] = self.limit_var.get()
+    def _on_limit_change(self, text: str) -> None:
+        self.settings["default_limit"] = text
         save_settings(self.settings)
 
-    def _on_sort_change(self, _value: str) -> None:
-        self.settings["default_sort"] = self.sort_var.get()
+    def _on_sort_change(self, text: str) -> None:
+        self.settings["default_sort"] = text
+        save_settings(self.settings)
+        self._re_sort_results()
+
+    def _on_subcategory_change(self, text: str) -> None:
+        self.settings["default_subcategory"] = text
         save_settings(self.settings)
 
     def _toggle_sort_direction(self) -> None:
         self.sort_ascending = not self.sort_ascending
-        self.sort_dir_btn.configure(text="▲" if self.sort_ascending else "▼")
+        self.sort_dir_btn.setText("▲" if self.sort_ascending else "▼")
         self.settings["sort_ascending"] = self.sort_ascending
         save_settings(self.settings)
-
-    # --------------------------------------------------------------- search
+        self._re_sort_results()
 
     def _search(self) -> None:
-        threading.Thread(target=self._do_search, daemon=True).start()
+        self._clear_results()
+        keyword = self.keyword_entry.text()
+        cat_name = self.category_box.currentText()
+        _, cat_id = self._resolve_category(cat_name)
+        sub_id = _sub_id_for_name(cat_id, self.subcategory_box.currentText())
+        try:
+            limit = int(self.limit_box.currentText())
+        except ValueError:
+            limit = 20
+        self.results_count.setText("Searching...")
+        self.worker = SearchWorker(cat_id, sub_id, keyword, limit)
+        self.worker.results_ready.connect(self._on_results)
+        self.worker.error.connect(self._on_search_error)
+        self.worker.finished.connect(self.worker.deleteLater)
+        self.worker.start()
+
+    def _on_search_error(self, msg: str) -> None:
+        self.results_count.setText(f"Error: {msg}")
 
     def _clear_results(self) -> None:
-        # FIX #3: only ever called via self.after() — runs on main thread
         for w in self.result_widgets:
-            try:
-                w.pack_forget()
-                w.destroy()
-            except Exception:
-                pass
+            w.deleteLater()
         self.result_widgets.clear()
 
     def _sort_results(self, results: list, sort_by: str) -> list:
         reverse = not self.sort_ascending
         if sort_by.startswith("Size"):
-            return sorted(
-                results,
-                key=lambda r: parse_size_mib(getattr(r, "size", "")),
-                reverse=reverse,
-            )
+            return sorted(results, key=lambda r: parse_size_mib(getattr(r, "size", "")), reverse=reverse)
         if sort_by.startswith("Seeders"):
-            return sorted(
-                results,
-                key=lambda r: safe_int(getattr(r, "seeders", 0)),
-                reverse=reverse,
-            )
+            return sorted(results, key=lambda r: safe_int(getattr(r, "seeders", 0)), reverse=reverse)
         if sort_by.startswith("Leechers"):
-            return sorted(
-                results,
-                key=lambda r: safe_int(getattr(r, "leechers", 0)),
-                reverse=reverse,
-            )
+            return sorted(results, key=lambda r: safe_int(getattr(r, "leechers", 0)), reverse=reverse)
         return results
 
-    def _do_search(self) -> None:
-        # FIX #3: schedule clear on main thread, not directly from worker thread
-        self.after(0, self._clear_results)
-        keyword = self.keyword_entry.get()
-        cat_name = self.category_var.get()
-        _, cat_id = self._resolve_category(cat_name)
-        sub_id = _sub_id_for_name(cat_id, self.subcategory_var.get())
-        try:
-            limit = int(self.limit_var.get())
-            results = search_by_category(cat_id, sub_id, keyword, limit=limit)
-            if not results:
-                return
-            results = self._sort_results(results, self.sort_var.get())
-            self.after(0, lambda: self._display_results(results))
-        except Exception:
-            pass
+    def _on_results(self, results: list) -> None:
+        self._last_results = results
+        if not results:
+            self.results_count.setText("No results found")
+            return
+        results = self._sort_results(results, self.sort_box.currentText())
+        self.results_count.setText(f"{len(results)} results")
+        self._create_result_cards(results)
 
-    def _display_results(self, results: list) -> None:
-        self.results_count.configure(text=f"{len(results)} results")
-        self.after(30, lambda: self._create_result_cards(results))
-
-    def _make_badge(self, parent, text: str, color: str) -> ctk.CTkLabel:
-        return ctk.CTkLabel(
-            parent,
-            text=text,
-            font=ctk.CTkFont(family="Segoe UI", size=11),
-            fg_color=color,
-            corner_radius=10,
-            text_color="white",
-            padx=8,
-            pady=2,
-        )
+    def _re_sort_results(self) -> None:
+        if not self._last_results:
+            return
+        self._clear_results()
+        results = self._sort_results(self._last_results, self.sort_box.currentText())
+        self.results_count.setText(f"{len(results)} results")
+        self._create_result_cards(results)
 
     def _create_result_cards(self, results: list) -> None:
-        is_dark = ctk.get_appearance_mode() == "Dark"
-        # FIX #5: plain hex strings for animation; COLORS["glass"] tuple restored at end
-        final_hex = "#2D2D44" if is_dark else "#FFFFFF"
-        bg_hex = "#1A1A2E" if is_dark else "#F0F0F5"
+        for r in results:
+            card = QFrame()
+            card.setObjectName("card")
+            card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            layout = QVBoxLayout(card)
+            layout.setContentsMargins(14, 10, 14, 10)
+            layout.setSpacing(6)
 
-        for i, r in enumerate(results):
-            card = ctk.CTkFrame(
-                self.results_frame, corner_radius=14, fg_color=final_hex
-            )
-            card.pack(fill="x", pady=5, padx=6)
-
-            top = ctk.CTkFrame(card, fg_color="transparent")
-            top.pack(fill="x", padx=14, pady=(10, 4))
-
-            ctk.CTkLabel(
-                top,
-                text=truncate(r.name, 120),
-                font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
-                anchor="w",
-                wraplength=1080,
-            ).pack(side="left", fill="x", expand=True)
+            top = QHBoxLayout()
+            name_lbl = QLabel(truncate(r.name, 120))
+            name_lbl.setWordWrap(True)
+            name_lbl.setFont(QFont(FONT_FAMILY, 13, QFont.Weight.Bold))
+            top.addWidget(name_lbl, stretch=1)
 
             magnet = getattr(r, "magnet", "")
-            ctk.CTkButton(
-                top,
-                text="Download",
-                width=96,
-                height=30,
-                font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-                fg_color=COLORS["secondary"],
-                hover_color="#059669",
-                corner_radius=15,
-                command=lambda m=magnet, n=r.name: self._download(m, n),
-            ).pack(side="right", padx=(12, 0))
+            dl_btn = QPushButton("Download")
+            dl_btn.setFixedSize(100, 28)
+            dl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            dl_btn.setStyleSheet(
+                f"QPushButton {{ background-color: {COLORS['secondary']}; color: white; border-radius: 8px; }}"
+                f"QPushButton:hover {{ background-color: {COLORS['s_hover']}; }}"
+            )
+            dl_btn.clicked.connect(lambda _checked, m=magnet, n=r.name: self._download(m, n))
+            top.addWidget(dl_btn)
+            layout.addLayout(top)
 
-            stats = ctk.CTkFrame(card, fg_color="transparent")
-            stats.pack(fill="x", padx=14, pady=(0, 10))
-
-            self._make_badge(
-                stats, getattr(r, "size", "Unknown"), COLORS["accent"]
-            ).pack(side="left", padx=(0, 6))
-            self._make_badge(
-                stats, f"▲ {getattr(r, 'seeders', 0)}", COLORS["secondary"]
-            ).pack(side="left", padx=(0, 6))
-            self._make_badge(
-                stats, f"▼ {getattr(r, 'leechers', 0)}", COLORS["warning"]
-            ).pack(side="left", padx=(0, 6))
-
+            stats = QHBoxLayout()
+            stats.setSpacing(6)
+            stats.addWidget(self._badge(getattr(r, "size", "Unknown"), COLORS["accent"]))
+            stats.addWidget(self._badge(f"S: {getattr(r, 'seeders', 0)}", COLORS["secondary"]))
+            stats.addWidget(self._badge(f"L: {getattr(r, 'leechers', 0)}", COLORS["warning"]))
             category = getattr(r, "category", "")
             if category:
-                ctk.CTkLabel(
-                    stats,
-                    text=category,
-                    font=ctk.CTkFont(family="Segoe UI", size=11),
-                    text_color=("#888888", "#888888"),
-                ).pack(side="left", padx=(4, 0))
+                cat_lbl = QLabel(category)
+                cat_lbl.setStyleSheet(f"color: {COLORS['text_muted']}; font-size: 11px;")
+                stats.addWidget(cat_lbl)
+            stats.addStretch()
+            layout.addLayout(stats)
 
             self.result_widgets.append(card)
-            stagger = min(i, 10) * 40
-            self._fade_in_card(card, bg_hex=bg_hex, final_hex=final_hex, delay=stagger)
+            self.results_layout.insertWidget(self.results_layout.count() - 1, card)
 
-    def _fade_in_card(
-        self, card: ctk.CTkFrame, bg_hex: str, final_hex: str, delay: int = 0
-    ) -> None:
-        # FIX #4: only change fg_color — never touch pack_configure so scrollframe stays stable
-        # FIX #5: restore COLORS["glass"] tuple at end so theme switching works post-animation
-        bg_rgb = CustomDropdown._hex_to_rgb(bg_hex)
-        final_rgb = CustomDropdown._hex_to_rgb(final_hex)
-        STEPS = 14
-        card.configure(fg_color=bg_hex)
-
-        def _tick(step: int) -> None:
-            if not card.winfo_exists():
-                return
-            if step > STEPS:
-                card.configure(fg_color=COLORS["glass"])
-                return
-            t = _ease_out(step / STEPS)
-            mixed = tuple(
-                int(bg_rgb[i] + (final_rgb[i] - bg_rgb[i]) * t) for i in range(3)
-            )
-            card.configure(fg_color=f"#{mixed[0]:02x}{mixed[1]:02x}{mixed[2]:02x}")
-            card.after(12, lambda: _tick(step + 1))
-
-        card.after(delay, lambda: _tick(0))
-
-    # ------------------------------------------------------------ downloads
-
-    def _download(self, magnet: str, name: str) -> None:
-        if not magnet:
-            messagebox.showerror("Error", "No magnet link available")
-            return
-        if any(dl.get("magnet") == magnet for dl in self.active_downloads.values()):
-            return
-        path = self.path_entry.get()
-        try:
-            os.makedirs(path, exist_ok=True)
-        except Exception as exc:
-            messagebox.showerror("Error", f"Cannot create folder: {exc}")
-            return
-        self._save_path()
-        self._start_download(magnet, path, name)
-
-    def _start_download(self, magnet: str, path: str, name: str) -> None:
-        self.empty_label.pack_forget()
-        self.download_counter += 1
-        dl_id = self.download_counter
-        manager = DownloadManager()
-
-        # FIX #6: rounded outer card (corner_radius=14), all inner frames transparent
-        # — no nested coloured boxes overlapping inside the card
-        item = ctk.CTkFrame(
-            self.downloads_scroll, fg_color=COLORS["glass"], corner_radius=14
+    def _badge(self, text: str, color: str) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setStyleSheet(
+            f"background-color: {color}; color: white; border-radius: 6px; padding: 2px 8px; font-size: 12px;"
         )
-        item.pack(fill="x", pady=4, padx=4)
+        lbl.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        return lbl
 
-        top = ctk.CTkFrame(item, fg_color="transparent")
-        top.pack(fill="x", padx=14, pady=(10, 4))
-
-        ctk.CTkLabel(
-            top,
-            text=truncate(name, 50),
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-            anchor="w",
-        ).pack(side="left", fill="x", expand=True)
-
-        stop_btn = ctk.CTkButton(
-            top,
-            text="Stop",
-            width=52,
-            height=26,
-            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
-            fg_color=COLORS["danger"],
-            hover_color="#B91C1C",
-            corner_radius=13,
-        )
-        stop_btn.pack(side="right", padx=(8, 0))
-
-        status_lbl = ctk.CTkLabel(
-            top,
-            text="Fetching metadata...",
-            font=ctk.CTkFont(family="Segoe UI", size=11),
-            text_color=COLORS["warning"],
-        )
-        status_lbl.pack(side="right", padx=(8, 0))
-
-        prog_row = ctk.CTkFrame(item, fg_color="transparent")
-        prog_row.pack(fill="x", padx=14, pady=(0, 10))
-
-        prog_bar = ctk.CTkProgressBar(
-            prog_row, height=6, corner_radius=3, progress_color=COLORS["primary"]
-        )
-        prog_bar.set(0)
-        prog_bar.pack(side="left", fill="x", expand=True)
-
-        prog_text = ctk.CTkLabel(
-            prog_row,
-            text="0%",
-            font=ctk.CTkFont(family="Segoe UI", size=11),
-            text_color=("#888888", "#888888"),
-            width=42,
-        )
-        prog_text.pack(side="right", padx=(8, 0))
-
-        self.active_downloads[dl_id] = {
-            "frame": item,
-            "status_label": status_lbl,
-            "progress_bar": prog_bar,
-            "progress_text": prog_text,
-            "stop_btn": stop_btn,
-            "manager": manager,
-            "name": name,
-            "magnet": magnet,
-        }
-        self._update_downloads_count()
-
-        def stop_download() -> None:
-            manager.cancel()
-            stop_btn.configure(state="disabled", text="✓")
-            self.after(
-                0,
-                lambda: status_lbl.configure(
-                    text="Stopping...", text_color=COLORS["danger"]
-                ),
-            )
-
-        stop_btn.configure(command=stop_download)
-
-        def update_progress(data: dict) -> None:
-            if dl_id not in self.active_downloads:
-                return
-            status = data.get("status")
-            if status == "fetching_metadata":
-                self.after(
-                    0,
-                    lambda: status_lbl.configure(
-                        text="Fetching metadata...", text_color=COLORS["warning"]
-                    ),
-                )
-            elif status == "downloading":
-                pct = data["progress"]
-                info = (
-                    f"{data['speed']:.1f} MB/s  ·  {data['peers']} peers  ·  "
-                    f"ETA {data['eta']}  ·  {data['downloaded']:.1f}/{data['total']:.1f} MB"
-                )
-                self.after(
-                    0,
-                    lambda p=pct, i=info: (
-                        prog_bar.set(p / 100),
-                        prog_text.configure(text=f"{p:.1f}%"),
-                        status_lbl.configure(text=i, text_color=COLORS["primary"]),
-                    ),
-                )
-            elif status == "complete":
-                self.after(
-                    0,
-                    lambda: (
-                        stop_btn.configure(state="disabled", text="✓"),
-                        prog_bar.set(1),
-                        prog_text.configure(text="100%"),
-                        status_lbl.configure(
-                            text="Complete", text_color=COLORS["secondary"]
-                        ),
-                        self._remove_download_item(dl_id, delay=5000),
-                    ),
-                )
-
-        def do_download() -> None:
-            try:
-                manager.download(
-                    magnet, path, timeout=600, progress_callback=update_progress
-                )
-            except Exception as exc:
-                error_msg = str(exc)
-                cancelled = "cancelled" in error_msg.lower()
-
-                def _handle() -> None:
-                    if dl_id not in self.active_downloads:
-                        return
-                    if cancelled:
-                        status_lbl.configure(
-                            text="Cancelled", text_color=COLORS["danger"]
-                        )
-                        stop_btn.configure(state="disabled", text="✓")
-                    else:
-                        status_lbl.configure(
-                            text=f"Error: {truncate(error_msg, 40)}",
-                            text_color=COLORS["danger"],
-                        )
-                    self._remove_download_item(
-                        dl_id, delay=3000 if cancelled else 10000
-                    )
-
-                self.after(0, _handle)
-
-        threading.Thread(target=do_download, daemon=True).start()
-
-    def _update_downloads_count(self) -> None:
-        count = len(self.active_downloads)
-        self.downloads_count.configure(text=f"({count})")
-        if count == 0:
-            self.empty_label.pack(pady=16)
-        else:
-            self.empty_label.pack_forget()
-
-    def _remove_download_item(self, dl_id: int, delay: int = 0) -> None:
-        def _remove() -> None:
-            dl = self.active_downloads.pop(dl_id, None)
-            if dl:
-                try:
-                    dl["frame"].pack_forget()
-                    dl["frame"].destroy()
-                except Exception:
-                    pass
-            self._update_downloads_count()
-
-        if delay:
-            self.after(delay, _remove)
-        else:
-            _remove()
+    def _browse(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Select Download Folder")
+        if folder:
+            self.path_entry.setText(folder)
+            self._save_path()
+            self._refresh_downloads_scan()
 
     def _save_path(self) -> None:
-        path = self.path_entry.get().strip()
+        path = self.path_entry.text().strip()
         if path and path != self.settings.get("download_path"):
             self.settings["download_path"] = path
             save_settings(self.settings)
 
-    def _browse(self) -> None:
-        folder = filedialog.askdirectory()
-        if folder:
-            self.path_entry.delete(0, "end")
-            self.path_entry.insert(0, folder)
-            self._save_path()
+    def _refresh_downloads_scan(self) -> None:
+        # Clear existing static rows (keep active downloads)
+        active_frames = {dl["frame"] for dl in self.active_downloads.values()}
+        i = 0
+        while i < self.downloads_layout.count() - 1:
+            item = self.downloads_layout.itemAt(i)
+            if item and item.widget() and item.widget() not in active_frames:
+                w = item.widget()
+                self.downloads_layout.removeWidget(w)
+                w.deleteLater()
+            else:
+                i += 1
+        self._scan_existing_downloads()
 
-    def _on_close(self) -> None:
+    def _download(self, magnet: str, name: str) -> None:
+        if not magnet:
+            QMessageBox.warning(self, "Error", "No magnet link available for this torrent.")
+            return
+        if magnet in self._pending_magnet:
+            return
+        if any(dl.get("magnet") == magnet for dl in self.active_downloads.values()):
+            return
+        path = self.path_entry.text().strip()
+        if not path:
+            path = os.path.join(os.path.expanduser("~"), "Downloads")
+        # Check if file already exists in folder
+        try:
+            os.makedirs(path, exist_ok=True)
+            for entry in os.listdir(path):
+                if entry.startswith("."):
+                    continue
+                if entry.lower() == name.lower() or name.lower() in entry.lower():
+                    QMessageBox.information(
+                        self, "Already Exists",
+                        f"'{entry}' already exists in the download folder."
+                    )
+                    return
+        except Exception as exc:
+            QMessageBox.warning(self, "Error", f"Cannot check folder:\n{exc}")
+            return
+        self._pending_magnet.add(magnet)
+        self._save_path()
+        self._start_download(magnet, path, name)
+
+    def _start_download(self, magnet: str, path: str, name: str) -> None:
+        self.download_counter += 1
+        dl_id = self.download_counter
+        manager = DownloadManager()
+
+        item = self._build_download_row(name)
+        self.downloads_layout.insertWidget(0, item)
+
+        self.active_downloads[dl_id] = {
+            "frame": item,
+            "meta_label": item.meta_label,
+            "progress_bar": item.progress_bar,
+            "pct_label": item.pct_label,
+            "stop_btn": item.stop_btn,
+            "del_btn": item.del_btn,
+            "manager": manager,
+            "name": name,
+            "magnet": magnet,
+            "worker": None,
+        }
+        self._refresh_downloads_badge()
+        self._update_downloads_count()
+
+        def on_stop() -> None:
+            manager.cancel()
+            item.stop_btn.setEnabled(False)
+            self._set_download_status(dl_id, "Stopping...", COLORS["danger"])
+
+        item.stop_btn.clicked.connect(on_stop)
+
+        worker = DownloadWorker(manager, magnet, path)
+
+        def on_progress(data: dict) -> None:
+            try:
+                if dl_id not in self.active_downloads:
+                    return
+                status = data.get("status")
+                if status == "fetching_metadata":
+                    self._set_download_status(dl_id, "Fetching metadata...", COLORS["warning"])
+                elif status == "downloading":
+                    pct = data["progress"]
+                    info = (f"{data['speed']:.1f} MB/s | {data['peers']} peers | "
+                            f"ETA {data['eta']} | {data['downloaded']:.1f}/{data['total']:.1f} MB")
+                    self._update_download_progress(dl_id, pct, info)
+                elif status == "complete":
+                    self._set_download_status(dl_id, "Complete", COLORS["secondary"])
+                    self._update_download_progress(dl_id, 100.0, "")
+                    self._pending_magnet.discard(magnet)
+                    dl = self.active_downloads.get(dl_id)
+                    if dl:
+                        dl["completed"] = True
+                        sb = dl.get("stop_btn")
+                        if sb:
+                            sb.hide()
+                        db = dl.get("del_btn")
+                        if db:
+                            db.show()
+                            db.clicked.connect(lambda _checked, n=name, f=dl["frame"]: self._delete_download(n, f))
+                    self._update_downloads_count()
+            except Exception:
+                pass
+
+        def on_error(msg: str) -> None:
+            try:
+                self._pending_magnet.discard(magnet)
+                if dl_id not in self.active_downloads:
+                    return
+                cancelled = "cancelled" in msg.lower()
+                if cancelled:
+                    self._set_download_status(dl_id, "Cancelled", COLORS["danger"])
+                else:
+                    self._set_download_status(dl_id, f"Error: {truncate(msg, 40)}", COLORS["danger"])
+                QTimer.singleShot(3000 if cancelled else 10000, lambda: self._remove_download_item(dl_id))
+            except Exception:
+                pass
+
+        def on_finished_ok() -> None:
+            self._pending_magnet.discard(magnet)
+
+        def on_finished() -> None:
+            self._pending_magnet.discard(magnet)
+
+        self.active_downloads[dl_id]["worker"] = worker
+        self._track_worker(worker)
+        worker.progress.connect(on_progress)
+        worker.error.connect(on_error)
+        worker.finished_ok.connect(on_finished_ok)
+        worker.finished.connect(on_finished)
+        worker.start()
+
+    def _build_download_row(self, name: str) -> QFrame:
+        row = QFrame()
+        row.setFixedHeight(68)
+        row.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        bg = COLORS["row_dark"] if self._dark else COLORS["row_light"]
+        row.setStyleSheet(
+            f"background-color: {bg}; border-radius: 8px;"
+        )
+
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(14, 8, 14, 8)
+        layout.setSpacing(10)
+
+        icon = QLabel("FILE")
+        icon_bg = "#2A2A3C" if self._dark else "#E2E2E8"
+        icon.setStyleSheet(
+            f"font-size: 12px; color: #8888A0; background: {icon_bg}; border-radius: 4px;"
+        )
+        icon.setFixedSize(40, 40)
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(icon)
+
+        info = QVBoxLayout()
+        info.setSpacing(2)
+        title = QLabel(truncate(name, 60))
+        title.setFont(QFont(FONT_FAMILY, 14, QFont.Weight.Bold))
+        title.setStyleSheet("background: transparent;")
+        info.addWidget(title)
+
+        meta = QLabel("Waiting...")
+        meta.setStyleSheet("color: #8888A0; font-size: 13px; background: transparent;")
+        info.addWidget(meta)
+        layout.addLayout(info, stretch=1)
+
+        prog_box = QVBoxLayout()
+        prog_box.setSpacing(2)
+        prog_box.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        prog_bar = QProgressBar()
+        prog_bar.setRange(0, 1000)
+        prog_bar.setValue(0)
+        prog_bar.setTextVisible(False)
+        prog_bar.setFixedSize(180, 8)
+        prog_box.addWidget(prog_bar)
+
+        pct_lbl = QLabel("0%")
+        pct_lbl.setStyleSheet("color: #8888A0; font-size: 13px; background: transparent;")
+        pct_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
+        prog_box.addWidget(pct_lbl)
+        layout.addLayout(prog_box)
+
+        stop_btn = QPushButton("Cancel")
+        stop_btn.setFixedSize(80, 32)
+        stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        stop_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {COLORS['danger']}; color: white; border-radius: 6px; font-size: 11px; padding: 2px 8px; }}"
+            f"QPushButton:hover {{ background-color: {COLORS['d_hover']}; }}"
+        )
+        layout.addWidget(stop_btn)
+
+        del_btn = QPushButton("Delete")
+        del_btn.setFixedSize(80, 32)
+        del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        del_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {COLORS['danger']}; color: white; border-radius: 6px; font-size: 11px; padding: 2px 8px; }}"
+            f"QPushButton:hover {{ background-color: {COLORS['d_hover']}; }}"
+        )
+        del_btn.hide()
+        layout.addWidget(del_btn)
+
+        row.meta_label = meta
+        row.progress_bar = prog_bar
+        row.pct_label = pct_lbl
+        row.stop_btn = stop_btn
+        row.del_btn = del_btn
+        return row
+
+    def _set_download_status(self, dl_id: int, text: str, color: str) -> None:
+        dl = self.active_downloads.get(dl_id)
+        if dl:
+            meta = dl.get("meta_label")
+            if meta:
+                meta.setText(text)
+                meta.setStyleSheet(f"color: {color}; font-size: 13px; background: transparent;")
+
+    def _update_download_progress(self, dl_id: int, pct: float, info: str) -> None:
+        dl = self.active_downloads.get(dl_id)
+        if not dl:
+            return
+        bar = dl.get("progress_bar")
+        txt = dl.get("pct_label")
+        meta = dl.get("meta_label")
+        if bar:
+            bar.setValue(int(pct * 10))
+        if txt:
+            txt.setText(f"{pct:.1f}%")
+        if meta and info:
+            meta.setText(info)
+            meta.setStyleSheet(f"color: {COLORS['primary']}; font-size: 13px; background: transparent;")
+
+    def _update_downloads_count(self) -> None:
+        count = sum(1 for dl in self.active_downloads.values() if not dl.get("completed"))
+        self.downloads_page_count.setText(f"({count})")
+        self._refresh_downloads_badge()
+
+    def _remove_download_item(self, dl_id: int) -> None:
+        dl = self.active_downloads.pop(dl_id, None)
+        if dl:
+            frame = dl["frame"]
+            self.downloads_layout.removeWidget(frame)
+            frame.deleteLater()
+        self._update_downloads_count()
+
+    def _delete_download(self, name: str, frame: QFrame | None = None) -> None:
+        path = self.path_entry.text().strip()
+        if not path:
+            path = os.path.join(os.path.expanduser("~"), "Downloads")
+        target = os.path.join(path, name)
+        reply = QMessageBox.question(
+            self, "Confirm Delete",
+            f"Delete '{name}' from disk?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        # Resolve actual path (handle name mismatches)
+        actual = target
+        if not os.path.exists(actual):
+            try:
+                for entry in os.listdir(path):
+                    if entry.lower() == name.lower() or name.lower() in entry.lower():
+                        actual = os.path.join(path, entry)
+                        break
+            except Exception:
+                pass
+        if not os.path.exists(actual):
+            QMessageBox.warning(self, "Not Found", f"File not found:\n{target}")
+            return
+
+        def on_delete_done(success: bool, msg: str) -> None:
+            if not success:
+                if msg == "not_found":
+                    QMessageBox.warning(self, "Not Found", f"File not found:\n{actual}")
+                else:
+                    QMessageBox.warning(self, "Error", f"Failed to delete:\n{msg}")
+                return
+            if frame:
+                self.downloads_layout.removeWidget(frame)
+                frame.deleteLater()
+                for dl_id, dl in list(self.active_downloads.items()):
+                    if dl.get("frame") is frame:
+                        self.active_downloads.pop(dl_id, None)
+                        break
+            self._update_downloads_count()
+
+        worker = DeleteWorker(actual)
+        self._track_worker(worker)
+        worker.delete_finished.connect(on_delete_done)
+        worker.start()
+
+    def _track_worker(self, worker: QThread) -> None:
+        self._workers.add(worker)
+
+    def closeEvent(self, event) -> None:
+        for w in list(self._workers):
+            w.wait(5000)
+        self._workers.clear()
         self.settings.update(
-            theme=ctk.get_appearance_mode().lower(),
-            default_category=self.category_var.get(),
-            default_subcategory=self.subcategory_var.get(),
-            default_limit=self.limit_var.get(),
-            default_sort=self.sort_var.get(),
+            theme="dark" if self._dark else "light",
+            default_category=self.category_box.currentText(),
+            default_subcategory=self.subcategory_box.currentText(),
+            default_limit=self.limit_box.currentText(),
+            default_sort=self.sort_box.currentText(),
             sort_ascending=self.sort_ascending,
-            download_path=self.path_entry.get(),
+            download_path=self.path_entry.text().strip(),
         )
         save_settings(self.settings)
-        self.destroy()
-
-    def report_callback_exception(self, exc_type, exc_val, exc_tb) -> None:
-        traceback.print_exception(exc_type, exc_val, exc_tb)
+        event.accept()
 
 
 if __name__ == "__main__":
-    app = NyaaApp()
-    app.mainloop()
+    app = QApplication(sys.argv)
+    window = NyaaApp()
+    window.show()
+    sys.exit(app.exec())

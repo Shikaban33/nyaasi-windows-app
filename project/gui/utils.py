@@ -1,0 +1,56 @@
+from __future__ import annotations
+
+import json
+import os
+from typing import Any
+
+from project.backend.category_handler import get_subcategories
+from project.gui.types import DEFAULT_SETTINGS, SETTINGS_FILE, _SIZE_RE, _SIZE_UNITS
+
+
+def load_settings() -> dict[str, Any]:
+    if os.path.exists(SETTINGS_FILE):
+        try:
+            with open(SETTINGS_FILE) as fh:
+                return {**DEFAULT_SETTINGS, **json.load(fh)}
+        except Exception:
+            pass
+    save_settings(DEFAULT_SETTINGS)
+    return dict(DEFAULT_SETTINGS)
+
+
+def save_settings(settings: dict[str, Any]) -> None:
+    try:
+        with open(SETTINGS_FILE, "w") as fh:
+            json.dump(settings, fh, indent=2)
+    except Exception:
+        pass
+
+
+def parse_size_mib(size_str: str) -> float:
+    if not size_str:
+        return 0.0
+    m = _SIZE_RE.match(str(size_str).replace("\xa0", " ").strip())
+    if m:
+        return float(m.group(1)) * _SIZE_UNITS.get(m.group(2).lower(), 1.0)
+    return 0.0
+
+
+def safe_int(value: Any) -> int:
+    try:
+        return int(value)
+    except (ValueError, TypeError):
+        return 0
+
+
+def truncate(text: str, limit: int) -> str:
+    return text[:limit] + "..." if len(text) > limit else text
+
+
+def _name_to_key(names: dict, name: str) -> Any:
+    return next(k for k, v in names.items() if v == name)
+
+
+def _sub_id_for_name(cat_id: Any, sub_name: str) -> int:
+    subs = get_subcategories(cat_id) or {}
+    return next((sid for sid, sname in subs.items() if sname == sub_name), 1)

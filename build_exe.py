@@ -103,14 +103,12 @@ def build():
         "--hidden-import=libtorrent",
         "--hidden-import=nyaapy",
         "--hidden-import=pydantic",
-        "--hidden-import=customtkinter",
-        "--hidden-import=darkdetect",
+        "--hidden-import=PySide6",
         "--hidden-import=requests",
         "--hidden-import=lxml",
 
-        # Collect all customtkinter data
-        "--collect-data=customtkinter",
-        "--collect-data=darkdetect",
+        # Collect PySide6 data
+        "--collect-data=PySide6",
     ]
 
     # Add icon if available
