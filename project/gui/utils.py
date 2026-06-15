@@ -5,7 +5,7 @@ import os
 from typing import Any
 
 from project.backend.category_handler import get_subcategories
-from project.gui.types import DEFAULT_SETTINGS, SETTINGS_FILE, _SIZE_RE, _SIZE_UNITS
+from project.gui.types import _SIZE_RE, _SIZE_UNITS, DEFAULT_SETTINGS, SETTINGS_FILE
 
 
 def load_settings() -> dict[str, Any]:

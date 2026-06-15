@@ -4,108 +4,86 @@ import os
 import sys
 from typing import Any
 
-from PySide6.QtCore import Qt, QThread, Signal, QTimer, QSize
-from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
-    QLineEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton,
-    QScrollArea, QSizePolicy, QSpacerItem, QStackedWidget, QVBoxLayout, QWidget,
-)
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QFont
-
-from project.gui.styles import COLORS, FONT_FAMILY, LIMIT_OPTIONS, SIDEBAR_W, SORT_OPTIONS, get_row_bg, get_stylesheet
-from project.gui.utils import (
-    load_settings, save_settings,
-    parse_size_mib, safe_int, truncate,
-    _name_to_key, _sub_id_for_name,
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSpacerItem,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
 )
 
 from project.backend.category_handler import (
-    get_categories, get_categories_names, get_subcategories,
+    get_categories,
+    get_categories_names,
+    get_subcategories,
 )
-from project.backend.downloader import DownloadManager
 from project.backend.nyaasi_handler import search_by_category
-
-
-class SearchWorker(QThread):
-    results_ready = Signal(list)
-    error = Signal(str)
-
-    def __init__(self, cat_id: int, sub_id: int, keyword: str, limit: int) -> None:
-        super().__init__()
-        self.cat_id = cat_id
-        self.sub_id = sub_id
-        self.keyword = keyword
-        self.limit = limit
-
-    def run(self) -> None:
-        try:
-            results = search_by_category(self.cat_id, self.sub_id, self.keyword, limit=self.limit)
-            self.results_ready.emit(results or [])
-        except Exception as exc:
-            self.error.emit(str(exc))
-
-
-class DownloadWorker(QThread):
-    progress = Signal(dict)
-    finished_ok = Signal()
-    error = Signal(str)
-
-    def __init__(self, manager: DownloadManager, magnet: str, path: str) -> None:
-        super().__init__()
-        self.manager = manager
-        self.magnet = magnet
-        self.path = path
-
-    def run(self) -> None:
-        try:
-            self.manager.download(
-                self.magnet, self.path, timeout=600, progress_callback=self._on_progress
-            )
-            self.finished_ok.emit()
-        except Exception as exc:
-            self.error.emit(str(exc))
-
-    def _on_progress(self, data: dict) -> None:
-        self.progress.emit(data)
-
-
-class DeleteWorker(QThread):
-    delete_finished = Signal(bool, str)
-
-    def __init__(self, target: str) -> None:
-        super().__init__()
-        self.target = target
-
-    def run(self) -> None:
-        try:
-            if os.path.isdir(self.target):
-                import shutil
-                shutil.rmtree(self.target)
-                self.delete_finished.emit(True, "")
-            elif os.path.isfile(self.target):
-                os.remove(self.target)
-                self.delete_finished.emit(True, "")
-            else:
-                self.delete_finished.emit(False, "not_found")
-        except Exception as exc:
-            self.delete_finished.emit(False, str(exc))
+from project.backend.torrent_service import TorrentService
+from project.gui.styles import (
+    COLORS,
+    FONT_FAMILY,
+    LIMIT_OPTIONS,
+    SIDEBAR_W,
+    SORT_OPTIONS,
+    get_row_bg,
+    get_stylesheet,
+)
+from project.gui.task_manager import TaskManager
+from project.gui.types import CONCURRENT_DOWNLOADS
+from project.gui.utils import (
+    _name_to_key,
+    _sub_id_for_name,
+    load_settings,
+    parse_size_mib,
+    safe_int,
+    save_settings,
+    truncate,
+)
 
 
 class NyaaApp(QMainWindow):
-
     def __init__(self) -> None:
         super().__init__()
         self.settings = load_settings()
         self._dark = self.settings["theme"] == "dark"
         self.active_downloads: dict[int, dict[str, Any]] = {}
         self._pending_magnet: set[str] = set()
-        self._workers: set[QThread] = set()
+        self._existing_download_rows: dict[str, QFrame] = {}
+        self._search_task_ids: set[object] = set()
+
         self.download_counter = 0
+        self._search_counter = 0
+        self._delete_counter = 0
+
+        self._pending_deletes: dict[object, tuple[str, QFrame | None]] = {}
         self.result_widgets: list[QWidget] = []
         self._last_results: list = []
         self.sort_ascending = self.settings["sort_ascending"]
         self.categories = get_categories()
         self.category_names = get_categories_names()
+
+        concurrent = int(self.settings.get("max_concurrent_downloads", 2))
+        self.torrent_service = TorrentService(active_downloads=concurrent)
+        self.tasks = TaskManager(self.torrent_service)
+        self.tasks.set_max_concurrent_downloads(concurrent)
+        self.tasks.task_result.connect(self._on_task_result)
+        self.tasks.task_progress.connect(self._on_task_progress)
+        self.tasks.task_error.connect(self._on_task_error)
+        self.tasks.task_finished.connect(self._on_task_finished)
 
         self.setWindowTitle("NyaaTorrent")
         self.resize(1400, 900)
@@ -125,6 +103,17 @@ class NyaaApp(QMainWindow):
 
         self._apply_theme()
         self._navigate_to(0)
+
+    def _normalize_download_name(self, name: str) -> str:
+        return name.strip().lower()
+
+    def _remove_existing_row_ref(self, frame: QFrame | None) -> None:
+        if frame is None:
+            return
+        for key, value in list(self._existing_download_rows.items()):
+            if value is frame:
+                self._existing_download_rows.pop(key, None)
+                break
 
     def _build_sidebar(self) -> None:
         self.sidebar = QWidget()
@@ -172,8 +161,10 @@ class NyaaApp(QMainWindow):
             self._refresh_downloads_badge()
 
     def _refresh_downloads_badge(self) -> None:
-        count = sum(1 for dl in self.active_downloads.values() if not dl.get("completed"))
-        text = "Downloads" if count == 0 else f"Downloads  ({count})"
+        count = sum(
+            1 for dl in self.active_downloads.values() if not dl.get("completed")
+        )
+        text = "Downloads" if count == 0 else f"Downloads ({count})"
         self.nav_buttons[1].setText(text)
 
     def _build_content(self) -> None:
@@ -217,7 +208,10 @@ class NyaaApp(QMainWindow):
         self.subcategory_box.currentTextChanged.connect(self._on_subcategory_change)
         self.subcategory_box.setFixedHeight(36)
         ctrl_layout.addWidget(self.subcategory_box)
-        self._update_subcategories(self.settings["default_category"], self.settings.get("default_subcategory", ""))
+        self._update_subcategories(
+            self.settings["default_category"],
+            self.settings.get("default_subcategory", ""),
+        )
 
         search_btn = QPushButton("Search")
         search_btn.setFixedHeight(36)
@@ -264,11 +258,13 @@ class NyaaApp(QMainWindow):
         scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
         self.results_container = QWidget()
+        self.results_container.setStyleSheet("background: transparent;")
         self.results_layout = QVBoxLayout(self.results_container)
         self.results_layout.setContentsMargins(0, 0, 0, 0)
         self.results_layout.setSpacing(8)
         self.results_layout.addStretch()
         scroll.setWidget(self.results_container)
+        scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
         layout.addWidget(scroll, stretch=1)
 
         self.stacked.addWidget(page)
@@ -295,7 +291,11 @@ class NyaaApp(QMainWindow):
         path_bar.setSpacing(8)
         path_bar.addWidget(QLabel("Save to"))
         self.path_entry = QLineEdit()
-        self.path_entry.setText(self.settings.get("download_path", os.path.join(os.path.expanduser("~"), "Downloads")))
+        self.path_entry.setText(
+            self.settings.get(
+                "download_path", os.path.join(os.path.expanduser("~"), "Downloads")
+            )
+        )
         self.path_entry.editingFinished.connect(self._save_path)
         path_bar.addWidget(self.path_entry, stretch=1)
         browse_btn = QPushButton("Browse")
@@ -309,19 +309,53 @@ class NyaaApp(QMainWindow):
         refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         refresh_btn.clicked.connect(self._refresh_downloads_scan)
         path_bar.addWidget(refresh_btn)
+
+        del_all_btn = QPushButton("Delete All")
+        del_all_btn.setFixedHeight(36)
+        del_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        del_all_btn.clicked.connect(self._delete_all_downloads)
+        path_bar.addWidget(del_all_btn)
+
+        cancel_all_btn = QPushButton("Cancel All")
+        cancel_all_btn.setFixedHeight(36)
+        cancel_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel_all_btn.clicked.connect(self._cancel_all_downloads)
+        path_bar.addWidget(cancel_all_btn)
+
+        path_bar.addStretch()
+
+        concurrent_lbl = QLabel("Concurrent")
+        path_bar.addWidget(concurrent_lbl)
+
+        self.concurrent_box = QComboBox()
+        self.concurrent_box.addItems([str(v) for v in CONCURRENT_DOWNLOADS])
+        self.concurrent_box.setCurrentText(
+            str(int(self.settings.get("max_concurrent_downloads", 2)))
+        )
+        self.concurrent_box.setFixedWidth(60)
+        self.concurrent_box.currentTextChanged.connect(self._on_max_concurrent_change)
+        path_bar.addWidget(self.concurrent_box)
         layout.addLayout(path_bar)
 
         self.downloads_scroll = QScrollArea()
         self.downloads_scroll.setWidgetResizable(True)
-        self.downloads_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.downloads_scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.downloads_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.downloads_scroll.setSizePolicy(
+            QSizePolicy.Expanding, QSizePolicy.Expanding
+        )
 
         self.downloads_container = QWidget()
+        self.downloads_container.setStyleSheet("background: transparent;")
         self.downloads_layout = QVBoxLayout(self.downloads_container)
         self.downloads_layout.setContentsMargins(0, 0, 0, 0)
         self.downloads_layout.setSpacing(0)
         self.downloads_layout.addStretch()
         self.downloads_scroll.setWidget(self.downloads_container)
+        self.downloads_scroll.setStyleSheet(
+            "QScrollArea { border: none; background: transparent; }"
+        )
         layout.addWidget(self.downloads_scroll, stretch=1)
 
         self.stacked.addWidget(page)
@@ -331,22 +365,69 @@ class NyaaApp(QMainWindow):
         path = self.path_entry.text().strip()
         if not path or not os.path.isdir(path):
             return
+
         try:
             entries = sorted(os.listdir(path))
         except Exception:
             return
+
+        active_names = {
+            self._normalize_download_name(dl["name"])
+            for dl in self.active_downloads.values()
+        }
+        pending_delete_names = {
+            self._normalize_download_name(name)
+            for name, _frame in self._pending_deletes.values()
+        }
+        existing_row_names = set(self._existing_download_rows.keys())
+
+        existing_norms = {
+            self._normalize_download_name(e)
+            for e in entries
+            if not e.startswith(".")
+        }
+
+        # Clean up ghost rows whose files were deleted externally
+        for norm, frame in list(self._existing_download_rows.items()):
+            if norm not in existing_norms:
+                self._remove_existing_row_ref(frame)
+                self.downloads_layout.removeWidget(frame)
+                frame.deleteLater()
+
         for entry in entries:
             if entry.startswith("."):
                 continue
+
+            norm = self._normalize_download_name(entry)
+
+            if norm in active_names:
+                continue
+            if norm in pending_delete_names:
+                continue
+            if norm in existing_row_names:
+                continue
+
             self._add_existing_row(entry)
+
         self._update_downloads_count()
 
     def _add_existing_row(self, name: str) -> None:
+        norm = self._normalize_download_name(name)
+        if norm in self._existing_download_rows:
+            return
+
         row = QFrame()
+        row.setProperty("row_name", norm)
+        row.setProperty("row_kind", "existing")
+        row.setFrameShape(QFrame.Shape.NoFrame)
+        row.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         row.setFixedHeight(68)
         row.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
         bg = COLORS["row_dark"] if self._dark else COLORS["row_light"]
-        row.setStyleSheet(f"background-color: {bg}; border-radius: 8px;")
+        row.setStyleSheet(
+            f"background-color: {bg}; border: none; border-radius: 8px;"
+        )
 
         layout = QHBoxLayout(row)
         layout.setContentsMargins(14, 8, 14, 8)
@@ -354,20 +435,25 @@ class NyaaApp(QMainWindow):
 
         icon = QLabel("FILE")
         icon_bg = "#2A2A3C" if self._dark else "#E2E2E8"
-        icon.setStyleSheet(f"font-size: 12px; color: #8888A0; background: {icon_bg}; border-radius: 4px;")
+        icon.setStyleSheet(
+            f"font-size: 12px; color: #8888A0; background: {icon_bg}; border-radius: 4px;"
+        )
         icon.setFixedSize(40, 40)
         icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(icon)
 
         info = QVBoxLayout()
         info.setSpacing(2)
+
         title = QLabel(truncate(name, 60))
         title.setFont(QFont(FONT_FAMILY, 14, QFont.Weight.Bold))
         title.setStyleSheet("background: transparent;")
         info.addWidget(title)
 
         meta = QLabel("Complete")
-        meta.setStyleSheet(f"color: {COLORS['secondary']}; font-size: 13px; background: transparent;")
+        meta.setStyleSheet(
+            f"color: {COLORS['secondary']}; font-size: 13px; background: transparent;"
+        )
         info.addWidget(meta)
         layout.addLayout(info, stretch=1)
 
@@ -376,13 +462,18 @@ class NyaaApp(QMainWindow):
         prog_bar.setValue(1000)
         prog_bar.setTextVisible(False)
         prog_bar.setFixedSize(180, 8)
+
         prog_box = QVBoxLayout()
         prog_box.setSpacing(2)
-        prog_box.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        prog_box.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
         prog_box.addWidget(prog_bar)
 
         pct_lbl = QLabel("100%")
-        pct_lbl.setStyleSheet("color: #8888A0; font-size: 13px; background: transparent;")
+        pct_lbl.setStyleSheet(
+            "color: #8888A0; font-size: 13px; background: transparent;"
+        )
         pct_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
         prog_box.addWidget(pct_lbl)
         layout.addLayout(prog_box)
@@ -394,9 +485,12 @@ class NyaaApp(QMainWindow):
             f"QPushButton {{ background-color: {COLORS['danger']}; color: white; border-radius: 6px; font-size: 11px; padding: 2px 8px; }}"
             f"QPushButton:hover {{ background-color: {COLORS['d_hover']}; }}"
         )
-        del_btn.clicked.connect(lambda _checked, n=name, f=row: self._delete_download(n, f))
+        del_btn.clicked.connect(
+            lambda _checked, n=name, f=row: self._delete_download(n, f)
+        )
         layout.addWidget(del_btn)
 
+        self._existing_download_rows[norm] = row
         self.downloads_layout.insertWidget(self.downloads_layout.count() - 1, row)
 
     def _apply_theme(self) -> None:
@@ -406,6 +500,7 @@ class NyaaApp(QMainWindow):
         self.sidebar.setStyleSheet(f"background-color: {sidebar_bg};")
         self.theme_btn.setStyleSheet(f"color: {muted}; background: transparent;")
         self._refresh_downloads_theme()
+        self._refresh_results_theme()
 
     def _refresh_downloads_theme(self) -> None:
         bg = COLORS["row_dark"] if self._dark else COLORS["row_light"]
@@ -415,13 +510,21 @@ class NyaaApp(QMainWindow):
             if not item or not item.widget():
                 continue
             row = item.widget()
-            row.setStyleSheet(f"background-color: {bg}; border-radius: 8px;")
-            # Update icon background
+            row.setStyleSheet(
+                f"background-color: {bg}; border: none; border-radius: 8px;"
+            )
             for child in row.findChildren(QLabel):
                 if child.text() == "FILE":
                     child.setStyleSheet(
                         f"font-size: 10px; color: #8888A0; background: {icon_bg}; border-radius: 4px;"
                     )
+
+    def _refresh_results_theme(self) -> None:
+        bg = COLORS["row_dark"] if self._dark else COLORS["row_light"]
+        for card in self.result_widgets:
+            card.setStyleSheet(
+                f"background-color: {bg}; border: none; border-radius: 8px;"
+            )
 
     def _apply_nav_styles(self) -> None:
         for btn in self.nav_buttons:
@@ -441,16 +544,23 @@ class NyaaApp(QMainWindow):
         key = _name_to_key(self.category_names, cat_name)
         return key, self.categories[key]
 
-    def _update_subcategories(self, category_name: str, preferred_sub: str = "") -> None:
+    def _update_subcategories(
+        self, category_name: str, preferred_sub: str = ""
+    ) -> None:
         _, cat_id = self._resolve_category(category_name)
         subs = get_subcategories(cat_id) or {}
         sub_names = list(subs.values()) or ["All"]
+
+        current_before_clear = preferred_sub or self.subcategory_box.currentText()
+
         self.subcategory_box.blockSignals(True)
         self.subcategory_box.clear()
         self.subcategory_box.addItems(sub_names)
-        target = preferred_sub or self.subcategory_box.currentText()
-        self.subcategory_box.setCurrentText(target if target in sub_names else sub_names[0])
+        self.subcategory_box.setCurrentText(
+            current_before_clear if current_before_clear in sub_names else sub_names[0]
+        )
         self.subcategory_box.blockSignals(False)
+
         self.settings.update(
             default_category=category_name,
             default_subcategory=self.subcategory_box.currentText(),
@@ -459,6 +569,15 @@ class NyaaApp(QMainWindow):
 
     def _on_limit_change(self, text: str) -> None:
         self.settings["default_limit"] = text
+        save_settings(self.settings)
+
+    def _on_max_concurrent_change(self, text: str) -> None:
+        try:
+            value = int(text)
+        except ValueError:
+            return
+        self.settings["max_concurrent_downloads"] = value
+        self.tasks.set_max_concurrent_downloads(value)
         save_settings(self.settings)
 
     def _on_sort_change(self, text: str) -> None:
@@ -488,28 +607,167 @@ class NyaaApp(QMainWindow):
         except ValueError:
             limit = 20
         self.results_count.setText("Searching...")
-        self.worker = SearchWorker(cat_id, sub_id, keyword, limit)
-        self.worker.results_ready.connect(self._on_results)
-        self.worker.error.connect(self._on_search_error)
-        self.worker.finished.connect(self.worker.deleteLater)
-        self.worker.start()
+        self._search_counter += 1
+        task_id = f"search:{self._search_counter}"
+        self._search_task_ids.add(task_id)
+        self.tasks.submit_search(task_id, cat_id, sub_id, keyword, limit)
 
     def _on_search_error(self, msg: str) -> None:
         self.results_count.setText(f"Error: {msg}")
 
+    def _on_task_result(self, task_type: str, task_id: object, result: object) -> None:
+        if task_type == "search":
+            self._on_results(result)
+
+        elif task_type == "download":
+            dl = self.active_downloads.get(task_id)
+            if dl:
+                self._pending_magnet.discard(dl.get("magnet", ""))
+
+        elif task_type == "delete":
+            info = self._pending_deletes.pop(task_id, None)
+            if info:
+                _name, frame = info
+                if frame:
+                    self._remove_existing_row_ref(frame)
+                    self.downloads_layout.removeWidget(frame)
+                    frame.deleteLater()
+
+                    for dl_id, dl in list(self.active_downloads.items()):
+                        if dl.get("frame") is frame:
+                            self.active_downloads.pop(dl_id, None)
+                            break
+
+                self._update_downloads_count()
+
+    def _on_task_progress(self, task_type: str, task_id: object, payload: dict) -> None:
+        if task_type != "download":
+            return
+
+        dl_id = task_id
+        if dl_id not in self.active_downloads:
+            return
+
+        status = payload.get("status")
+
+        if status == "queued":
+            self._set_download_status(dl_id, "Queued...", COLORS["warning"])
+
+        elif status == "fetching_metadata":
+            self._set_download_status(dl_id, "Fetching metadata...", COLORS["warning"])
+
+        elif status == "downloading":
+            pct = payload["progress"]
+            info = (
+                f"{payload['speed']:.1f} MB/s | {payload['peers']} peers | "
+                f"ETA {payload['eta']} | {payload['downloaded']:.1f}/{payload['total']:.1f} MB"
+            )
+            self._update_download_progress(dl_id, pct, info)
+
+        elif status == "complete":
+            self._set_download_status(dl_id, "Complete", COLORS["secondary"])
+            self._update_download_progress(dl_id, 100.0, "")
+
+            dl = self.active_downloads.get(dl_id)
+            if dl:
+                self._pending_magnet.discard(dl.get("magnet", ""))
+                dl["completed"] = True
+
+                sb = dl.get("stop_btn")
+                if sb:
+                    sb.hide()
+
+                db = dl.get("del_btn")
+                if db:
+                    try:
+                        db.clicked.disconnect()
+                    except Exception:
+                        pass
+                    db.show()
+                    db.clicked.connect(
+                        lambda _checked, n=dl["name"], f=dl["frame"]: (
+                            self._delete_download(n, f)
+                        )
+                    )
+
+            self._update_downloads_count()
+
+    def _on_task_error(self, task_type: str, task_id: object, msg: str) -> None:
+        if task_type == "search":
+            self.results_count.setText(f"Error: {msg}")
+
+        elif task_type == "download":
+            dl_id = task_id
+            dl = self.active_downloads.get(dl_id)
+            if dl:
+                self._pending_magnet.discard(dl.get("magnet", ""))
+
+            if dl_id not in self.active_downloads:
+                return
+
+            cancelled = "cancelled" in msg.lower()
+            if cancelled:
+                self._set_download_status(dl_id, "Cancelled", COLORS["danger"])
+            else:
+                self._set_download_status(
+                    dl_id, f"Error: {truncate(msg, 40)}", COLORS["danger"]
+                )
+
+            QTimer.singleShot(
+                3000 if cancelled else 10000,
+                lambda: self._remove_download_item(dl_id),
+            )
+
+        elif task_type == "delete":
+            info = self._pending_deletes.pop(task_id, None)
+            if info:
+                name, frame = info
+                if frame:
+                    self._remove_existing_row_ref(frame)
+                    self.downloads_layout.removeWidget(frame)
+                    frame.deleteLater()
+                    for dl_id, dl in list(self.active_downloads.items()):
+                        if dl.get("frame") is frame:
+                            self.active_downloads.pop(dl_id, None)
+                            break
+                    self._update_downloads_count()
+                else:
+                    QMessageBox.warning(self, "Error", f"Failed to delete '{name}':\n{msg}")
+
+    def _on_task_finished(self, task_type: str, task_id: object) -> None:
+        if task_type == "download":
+            dl = self.active_downloads.get(task_id)
+            if dl:
+                self._pending_magnet.discard(dl.get("magnet", ""))
+        elif task_type == "search":
+            self._search_task_ids.discard(task_id)
+
     def _clear_results(self) -> None:
         for w in self.result_widgets:
+            self.results_layout.removeWidget(w)
             w.deleteLater()
         self.result_widgets.clear()
 
     def _sort_results(self, results: list, sort_by: str) -> list:
         reverse = not self.sort_ascending
         if sort_by.startswith("Size"):
-            return sorted(results, key=lambda r: parse_size_mib(getattr(r, "size", "")), reverse=reverse)
+            return sorted(
+                results,
+                key=lambda r: parse_size_mib(getattr(r, "size", "")),
+                reverse=reverse,
+            )
         if sort_by.startswith("Seeders"):
-            return sorted(results, key=lambda r: safe_int(getattr(r, "seeders", 0)), reverse=reverse)
+            return sorted(
+                results,
+                key=lambda r: safe_int(getattr(r, "seeders", 0)),
+                reverse=reverse,
+            )
         if sort_by.startswith("Leechers"):
-            return sorted(results, key=lambda r: safe_int(getattr(r, "leechers", 0)), reverse=reverse)
+            return sorted(
+                results,
+                key=lambda r: safe_int(getattr(r, "leechers", 0)),
+                reverse=reverse,
+            )
         return results
 
     def _on_results(self, results: list) -> None:
@@ -533,7 +791,13 @@ class NyaaApp(QMainWindow):
         for r in results:
             card = QFrame()
             card.setObjectName("card")
+            card.setFrameShape(QFrame.Shape.NoFrame)
+            card.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
             card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            bg = COLORS["row_dark"] if self._dark else COLORS["row_light"]
+            card.setStyleSheet(
+                f"background-color: {bg}; border: none; border-radius: 8px;"
+            )
             layout = QVBoxLayout(card)
             layout.setContentsMargins(14, 10, 14, 10)
             layout.setSpacing(6)
@@ -542,6 +806,7 @@ class NyaaApp(QMainWindow):
             name_lbl = QLabel(truncate(r.name, 120))
             name_lbl.setWordWrap(True)
             name_lbl.setFont(QFont(FONT_FAMILY, 13, QFont.Weight.Bold))
+            name_lbl.setStyleSheet("background: transparent;")
             top.addWidget(name_lbl, stretch=1)
 
             magnet = getattr(r, "magnet", "")
@@ -552,20 +817,23 @@ class NyaaApp(QMainWindow):
                 f"QPushButton {{ background-color: {COLORS['secondary']}; color: white; border-radius: 8px; }}"
                 f"QPushButton:hover {{ background-color: {COLORS['s_hover']}; }}"
             )
-            dl_btn.clicked.connect(lambda _checked, m=magnet, n=r.name: self._download(m, n))
+            dl_btn.clicked.connect(
+                lambda _checked, m=magnet, n=r.name: self._download(m, n)
+            )
             top.addWidget(dl_btn)
             layout.addLayout(top)
 
             stats = QHBoxLayout()
             stats.setSpacing(6)
-            stats.addWidget(self._badge(getattr(r, "size", "Unknown"), COLORS["accent"]))
-            stats.addWidget(self._badge(f"S: {getattr(r, 'seeders', 0)}", COLORS["secondary"]))
-            stats.addWidget(self._badge(f"L: {getattr(r, 'leechers', 0)}", COLORS["warning"]))
-            category = getattr(r, "category", "")
-            if category:
-                cat_lbl = QLabel(category)
-                cat_lbl.setStyleSheet(f"color: {COLORS['text_muted']}; font-size: 11px;")
-                stats.addWidget(cat_lbl)
+            stats.addWidget(
+                self._badge(getattr(r, "size", "Unknown"), COLORS["accent"])
+            )
+            stats.addWidget(
+                self._badge(f"S: {getattr(r, 'seeders', 0)}", COLORS["secondary"])
+            )
+            stats.addWidget(
+                self._badge(f"L: {getattr(r, 'leechers', 0)}", COLORS["warning"])
+            )
             stats.addStretch()
             layout.addLayout(stats)
 
@@ -594,22 +862,27 @@ class NyaaApp(QMainWindow):
             save_settings(self.settings)
 
     def _refresh_downloads_scan(self) -> None:
-        # Clear existing static rows (keep active downloads)
         active_frames = {dl["frame"] for dl in self.active_downloads.values()}
+
         i = 0
         while i < self.downloads_layout.count() - 1:
             item = self.downloads_layout.itemAt(i)
-            if item and item.widget() and item.widget() not in active_frames:
-                w = item.widget()
-                self.downloads_layout.removeWidget(w)
-                w.deleteLater()
+            widget = item.widget() if item else None
+
+            if widget and widget not in active_frames:
+                self._remove_existing_row_ref(widget)
+                self.downloads_layout.removeWidget(widget)
+                widget.deleteLater()
             else:
                 i += 1
+
         self._scan_existing_downloads()
 
     def _download(self, magnet: str, name: str) -> None:
         if not magnet:
-            QMessageBox.warning(self, "Error", "No magnet link available for this torrent.")
+            QMessageBox.warning(
+                self, "Error", "No magnet link available for this torrent."
+            )
             return
         if magnet in self._pending_magnet:
             return
@@ -626,8 +899,9 @@ class NyaaApp(QMainWindow):
                     continue
                 if entry.lower() == name.lower() or name.lower() in entry.lower():
                     QMessageBox.information(
-                        self, "Already Exists",
-                        f"'{entry}' already exists in the download folder."
+                        self,
+                        "Already Exists",
+                        f"'{entry}' already exists in the download folder.",
                     )
                     return
         except Exception as exc:
@@ -640,7 +914,6 @@ class NyaaApp(QMainWindow):
     def _start_download(self, magnet: str, path: str, name: str) -> None:
         self.download_counter += 1
         dl_id = self.download_counter
-        manager = DownloadManager()
 
         item = self._build_download_row(name)
         self.downloads_layout.insertWidget(0, item)
@@ -652,88 +925,36 @@ class NyaaApp(QMainWindow):
             "pct_label": item.pct_label,
             "stop_btn": item.stop_btn,
             "del_btn": item.del_btn,
-            "manager": manager,
             "name": name,
             "magnet": magnet,
-            "worker": None,
+            "completed": False,
         }
         self._refresh_downloads_badge()
         self._update_downloads_count()
 
         def on_stop() -> None:
-            manager.cancel()
+            self.tasks.cancel_download(dl_id)
             item.stop_btn.setEnabled(False)
             self._set_download_status(dl_id, "Stopping...", COLORS["danger"])
 
         item.stop_btn.clicked.connect(on_stop)
 
-        worker = DownloadWorker(manager, magnet, path)
+        concurrent = int(self.settings.get("max_concurrent_downloads", 2))
+        self.torrent_service.set_active_downloads(concurrent)
+        self.tasks.set_max_concurrent_downloads(concurrent)
 
-        def on_progress(data: dict) -> None:
-            try:
-                if dl_id not in self.active_downloads:
-                    return
-                status = data.get("status")
-                if status == "fetching_metadata":
-                    self._set_download_status(dl_id, "Fetching metadata...", COLORS["warning"])
-                elif status == "downloading":
-                    pct = data["progress"]
-                    info = (f"{data['speed']:.1f} MB/s | {data['peers']} peers | "
-                            f"ETA {data['eta']} | {data['downloaded']:.1f}/{data['total']:.1f} MB")
-                    self._update_download_progress(dl_id, pct, info)
-                elif status == "complete":
-                    self._set_download_status(dl_id, "Complete", COLORS["secondary"])
-                    self._update_download_progress(dl_id, 100.0, "")
-                    self._pending_magnet.discard(magnet)
-                    dl = self.active_downloads.get(dl_id)
-                    if dl:
-                        dl["completed"] = True
-                        sb = dl.get("stop_btn")
-                        if sb:
-                            sb.hide()
-                        db = dl.get("del_btn")
-                        if db:
-                            db.show()
-                            db.clicked.connect(lambda _checked, n=name, f=dl["frame"]: self._delete_download(n, f))
-                    self._update_downloads_count()
-            except Exception:
-                pass
-
-        def on_error(msg: str) -> None:
-            try:
-                self._pending_magnet.discard(magnet)
-                if dl_id not in self.active_downloads:
-                    return
-                cancelled = "cancelled" in msg.lower()
-                if cancelled:
-                    self._set_download_status(dl_id, "Cancelled", COLORS["danger"])
-                else:
-                    self._set_download_status(dl_id, f"Error: {truncate(msg, 40)}", COLORS["danger"])
-                QTimer.singleShot(3000 if cancelled else 10000, lambda: self._remove_download_item(dl_id))
-            except Exception:
-                pass
-
-        def on_finished_ok() -> None:
-            self._pending_magnet.discard(magnet)
-
-        def on_finished() -> None:
-            self._pending_magnet.discard(magnet)
-
-        self.active_downloads[dl_id]["worker"] = worker
-        self._track_worker(worker)
-        worker.progress.connect(on_progress)
-        worker.error.connect(on_error)
-        worker.finished_ok.connect(on_finished_ok)
-        worker.finished.connect(on_finished)
-        worker.start()
+        self.tasks.submit_download(dl_id, magnet, path)
 
     def _build_download_row(self, name: str) -> QFrame:
         row = QFrame()
+        row.setProperty("row_kind", "active")
+        row.setFrameShape(QFrame.Shape.NoFrame)
+        row.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         row.setFixedHeight(68)
         row.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         bg = COLORS["row_dark"] if self._dark else COLORS["row_light"]
         row.setStyleSheet(
-            f"background-color: {bg}; border-radius: 8px;"
+            f"background-color: {bg}; border: none; border-radius: 8px;"
         )
 
         layout = QHBoxLayout(row)
@@ -763,7 +984,9 @@ class NyaaApp(QMainWindow):
 
         prog_box = QVBoxLayout()
         prog_box.setSpacing(2)
-        prog_box.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        prog_box.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
 
         prog_bar = QProgressBar()
         prog_bar.setRange(0, 1000)
@@ -773,7 +996,9 @@ class NyaaApp(QMainWindow):
         prog_box.addWidget(prog_bar)
 
         pct_lbl = QLabel("0%")
-        pct_lbl.setStyleSheet("color: #8888A0; font-size: 13px; background: transparent;")
+        pct_lbl.setStyleSheet(
+            "color: #8888A0; font-size: 13px; background: transparent;"
+        )
         pct_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
         prog_box.addWidget(pct_lbl)
         layout.addLayout(prog_box)
@@ -810,7 +1035,9 @@ class NyaaApp(QMainWindow):
             meta = dl.get("meta_label")
             if meta:
                 meta.setText(text)
-                meta.setStyleSheet(f"color: {color}; font-size: 13px; background: transparent;")
+                meta.setStyleSheet(
+                    f"color: {color}; font-size: 13px; background: transparent;"
+                )
 
     def _update_download_progress(self, dl_id: int, pct: float, info: str) -> None:
         dl = self.active_downloads.get(dl_id)
@@ -825,10 +1052,14 @@ class NyaaApp(QMainWindow):
             txt.setText(f"{pct:.1f}%")
         if meta and info:
             meta.setText(info)
-            meta.setStyleSheet(f"color: {COLORS['primary']}; font-size: 13px; background: transparent;")
+            meta.setStyleSheet(
+                f"color: {COLORS['primary']}; font-size: 13px; background: transparent;"
+            )
 
     def _update_downloads_count(self) -> None:
-        count = sum(1 for dl in self.active_downloads.values() if not dl.get("completed"))
+        count = sum(
+            1 for dl in self.active_downloads.values() if not dl.get("completed")
+        )
         self.downloads_page_count.setText(f"({count})")
         self._refresh_downloads_badge()
 
@@ -836,6 +1067,7 @@ class NyaaApp(QMainWindow):
         dl = self.active_downloads.pop(dl_id, None)
         if dl:
             frame = dl["frame"]
+            self._remove_existing_row_ref(frame)
             self.downloads_layout.removeWidget(frame)
             frame.deleteLater()
         self._update_downloads_count()
@@ -846,7 +1078,8 @@ class NyaaApp(QMainWindow):
             path = os.path.join(os.path.expanduser("~"), "Downloads")
         target = os.path.join(path, name)
         reply = QMessageBox.question(
-            self, "Confirm Delete",
+            self,
+            "Confirm Delete",
             f"Delete '{name}' from disk?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
@@ -863,37 +1096,79 @@ class NyaaApp(QMainWindow):
             except Exception:
                 pass
         if not os.path.exists(actual):
-            QMessageBox.warning(self, "Not Found", f"File not found:\n{target}")
-            return
-
-        def on_delete_done(success: bool, msg: str) -> None:
-            if not success:
-                if msg == "not_found":
-                    QMessageBox.warning(self, "Not Found", f"File not found:\n{actual}")
-                else:
-                    QMessageBox.warning(self, "Error", f"Failed to delete:\n{msg}")
-                return
             if frame:
+                self._remove_existing_row_ref(frame)
                 self.downloads_layout.removeWidget(frame)
                 frame.deleteLater()
-                for dl_id, dl in list(self.active_downloads.items()):
-                    if dl.get("frame") is frame:
-                        self.active_downloads.pop(dl_id, None)
-                        break
-            self._update_downloads_count()
+                self._update_downloads_count()
+            else:
+                QMessageBox.warning(self, "Not Found", f"File not found:\n{target}")
+            return
 
-        worker = DeleteWorker(actual)
-        self._track_worker(worker)
-        worker.delete_finished.connect(on_delete_done)
-        worker.start()
+        self._delete_counter += 1
+        del_id = f"delete:{self._delete_counter}"
+        self._pending_deletes[del_id] = (name, frame)
+        self.tasks.submit_delete(del_id, actual)
 
-    def _track_worker(self, worker: QThread) -> None:
-        self._workers.add(worker)
+    def _delete_all_downloads(self) -> None:
+        path = self.path_entry.text().strip()
+        if not path:
+            path = os.path.join(os.path.expanduser("~"), "Downloads")
+
+        rows_to_delete: list[tuple[str, QFrame]] = []
+        for norm, frame in list(self._existing_download_rows.items()):
+            # Resolve actual file/folder path from normalized name
+            actual = os.path.join(path, norm)
+            if not os.path.exists(actual):
+                try:
+                    for entry in os.listdir(path):
+                        if entry.lower() == norm or norm in entry.lower():
+                            actual = os.path.join(path, entry)
+                            break
+                except Exception:
+                    pass
+            if os.path.exists(actual):
+                rows_to_delete.append((actual, frame))
+
+        if not rows_to_delete:
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "Confirm Delete All",
+            f"Delete {len(rows_to_delete)} completed item(s) from disk?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        for actual_path, frame in rows_to_delete:
+            self._delete_counter += 1
+            del_id = f"delete:{self._delete_counter}"
+            name = os.path.basename(actual_path)
+            self._pending_deletes[del_id] = (name, frame)
+            self.tasks.submit_delete(del_id, actual_path)
+
+    def _cancel_all_downloads(self) -> None:
+        active = [
+            dl_id
+            for dl_id, dl in list(self.active_downloads.items())
+            if not dl.get("completed")
+        ]
+        if not active:
+            return
+
+        for dl_id in active:
+            self.tasks.cancel_download(dl_id)
+            dl = self.active_downloads.get(dl_id)
+            if dl:
+                sb = dl.get("stop_btn")
+                if sb:
+                    sb.setEnabled(False)
+                self._set_download_status(dl_id, "Cancelling...", COLORS["danger"])
 
     def closeEvent(self, event) -> None:
-        for w in list(self._workers):
-            w.wait(5000)
-        self._workers.clear()
+        self.torrent_service.shutdown()
         self.settings.update(
             theme="dark" if self._dark else "light",
             default_category=self.category_box.currentText(),
@@ -902,6 +1177,7 @@ class NyaaApp(QMainWindow):
             default_sort=self.sort_box.currentText(),
             sort_ascending=self.sort_ascending,
             download_path=self.path_entry.text().strip(),
+            max_concurrent_downloads=int(self.concurrent_box.currentText()),
         )
         save_settings(self.settings)
         event.accept()

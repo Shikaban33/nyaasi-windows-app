@@ -47,6 +47,7 @@ SIDEBAR_W = 200
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 
+
 def get_row_bg(dark: bool) -> str:
     return COLORS["row_dark"] if dark else COLORS["row_light"]
 
@@ -188,7 +189,7 @@ def get_stylesheet(dark: bool) -> str:
         }}
         QFrame#card {{
             background-color: {card};
-            border: 1px solid {border};
+            border: none;
             border-radius: 12px;
         }}
         QLabel#muted {{
