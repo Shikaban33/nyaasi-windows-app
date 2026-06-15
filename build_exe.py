@@ -95,19 +95,21 @@ def build():
         "--add-data=project/backend/types.py;project/backend",
         "--add-data=project/backend/category_handler.py;project/backend",
         "--add-data=project/backend/nyaasi_handler.py;project/backend",
-        "--add-data=project/backend/downloader.py;project/backend",
+        "--add-data=project/backend/torrent_service.py;project/backend",
         "--add-data=project/gui/__init__.py;project/gui",
         "--add-data=project/gui/gui.py;project/gui",
+        "--add-data=project/gui/task_manager.py;project/gui",
 
         # Hidden imports for project modules
         "--hidden-import=project.gui.styles",
         "--hidden-import=project.gui.utils",
         "--hidden-import=project.gui.types",
+        "--hidden-import=project.gui.task_manager",
         "--hidden-import=project.backend.types",
         "--hidden-import=project.backend.mappings",
         "--hidden-import=project.backend.category_handler",
         "--hidden-import=project.backend.nyaasi_handler",
-        "--hidden-import=project.backend.downloader",
+        "--hidden-import=project.backend.torrent_service",
         # Hidden imports for external packages
         "--hidden-import=libtorrent",
         "--hidden-import=nyaapy",

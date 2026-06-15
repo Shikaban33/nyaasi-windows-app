@@ -382,9 +382,7 @@ class NyaaApp(QMainWindow):
         existing_row_names = set(self._existing_download_rows.keys())
 
         existing_norms = {
-            self._normalize_download_name(e)
-            for e in entries
-            if not e.startswith(".")
+            self._normalize_download_name(e) for e in entries if not e.startswith(".")
         }
 
         # Clean up ghost rows whose files were deleted externally
@@ -425,9 +423,7 @@ class NyaaApp(QMainWindow):
         row.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
         bg = COLORS["row_dark"] if self._dark else COLORS["row_light"]
-        row.setStyleSheet(
-            f"background-color: {bg}; border: none; border-radius: 8px;"
-        )
+        row.setStyleSheet(f"background-color: {bg}; border: none; border-radius: 8px;")
 
         layout = QHBoxLayout(row)
         layout.setContentsMargins(14, 8, 14, 8)
@@ -732,7 +728,9 @@ class NyaaApp(QMainWindow):
                             break
                     self._update_downloads_count()
                 else:
-                    QMessageBox.warning(self, "Error", f"Failed to delete '{name}':\n{msg}")
+                    QMessageBox.warning(
+                        self, "Error", f"Failed to delete '{name}':\n{msg}"
+                    )
 
     def _on_task_finished(self, task_type: str, task_id: object) -> None:
         if task_type == "download":
@@ -953,9 +951,7 @@ class NyaaApp(QMainWindow):
         row.setFixedHeight(68)
         row.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         bg = COLORS["row_dark"] if self._dark else COLORS["row_light"]
-        row.setStyleSheet(
-            f"background-color: {bg}; border: none; border-radius: 8px;"
-        )
+        row.setStyleSheet(f"background-color: {bg}; border: none; border-radius: 8px;")
 
         layout = QHBoxLayout(row)
         layout.setContentsMargins(14, 8, 14, 8)
