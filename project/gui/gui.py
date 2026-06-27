@@ -444,6 +444,7 @@ class NyaaApp(QMainWindow):
         title = QLabel(truncate(name, 60))
         title.setFont(QFont(FONT_FAMILY, 14, QFont.Weight.Bold))
         title.setStyleSheet("background: transparent;")
+        title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         info.addWidget(title)
 
         meta = QLabel("Complete")
@@ -971,6 +972,7 @@ class NyaaApp(QMainWindow):
         title = QLabel(truncate(name, 60))
         title.setFont(QFont(FONT_FAMILY, 14, QFont.Weight.Bold))
         title.setStyleSheet("background: transparent;")
+        title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         info.addWidget(title)
 
         meta = QLabel("Waiting...")
