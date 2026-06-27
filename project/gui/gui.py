@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 from typing import Any
 
@@ -8,6 +9,7 @@ from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -63,6 +65,7 @@ class NyaaApp(QMainWindow):
         self.active_downloads: dict[int, dict[str, Any]] = {}
         self._pending_magnet: set[str] = set()
         self._existing_download_rows: dict[str, QFrame] = {}
+        self._selected_existing_rows: set[str] = set()
         self._search_task_ids: set[object] = set()
 
         self.download_counter = 0
@@ -107,13 +110,18 @@ class NyaaApp(QMainWindow):
     def _normalize_download_name(self, name: str) -> str:
         return name.strip().lower()
 
-    def _remove_existing_row_ref(self, frame: QFrame | None) -> None:
-        if frame is None:
+    def _remove_existing_row_ref(self, ref: QFrame | str | None) -> None:
+        if ref is None:
             return
-        for key, value in list(self._existing_download_rows.items()):
-            if value is frame:
-                self._existing_download_rows.pop(key, None)
-                break
+        if isinstance(ref, str):
+            self._existing_download_rows.pop(ref, None)
+            self._selected_existing_rows.discard(ref)
+        else:
+            for key, value in list(self._existing_download_rows.items()):
+                if value is ref:
+                    self._existing_download_rows.pop(key, None)
+                    self._selected_existing_rows.discard(key)
+                    break
 
     def _build_sidebar(self) -> None:
         self.sidebar = QWidget()
@@ -316,6 +324,12 @@ class NyaaApp(QMainWindow):
         del_all_btn.clicked.connect(self._delete_all_downloads)
         path_bar.addWidget(del_all_btn)
 
+        move_btn = QPushButton("Move Selected")
+        move_btn.setFixedHeight(36)
+        move_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        move_btn.clicked.connect(self._move_selected_downloads)
+        path_bar.addWidget(move_btn)
+
         cancel_all_btn = QPushButton("Cancel All")
         cancel_all_btn.setFixedHeight(36)
         cancel_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -429,6 +443,14 @@ class NyaaApp(QMainWindow):
         layout.setContentsMargins(14, 8, 14, 8)
         layout.setSpacing(10)
 
+        chk = QCheckBox()
+        chk.setChecked(norm in self._selected_existing_rows)
+        chk.setStyleSheet("background: transparent;")
+        chk.stateChanged.connect(
+            lambda state, n=norm: self._on_existing_select(n, state)
+        )
+        layout.addWidget(chk)
+
         icon = QLabel("FILE")
         icon_bg = "#2A2A3C" if self._dark else "#E2E2E8"
         icon.setStyleSheet(
@@ -489,6 +511,62 @@ class NyaaApp(QMainWindow):
 
         self._existing_download_rows[norm] = row
         self.downloads_layout.insertWidget(self.downloads_layout.count() - 1, row)
+
+    def _on_existing_select(self, norm: str, state: int) -> None:
+        if state == Qt.CheckState.Checked.value:
+            self._selected_existing_rows.add(norm)
+        else:
+            self._selected_existing_rows.discard(norm)
+
+    def _move_selected_downloads(self) -> None:
+        if not self._selected_existing_rows:
+            return
+
+        dst = QFileDialog.getExistingDirectory(
+            self, "Select destination folder", self.path_entry.text().strip()
+        )
+        if not dst:
+            return
+
+        src_path = self.path_entry.text().strip()
+        if not src_path or not os.path.isdir(src_path):
+            src_path = os.path.join(os.path.expanduser("~"), "Downloads")
+
+        moved: list[str] = []
+        failed: list[str] = []
+
+        for norm in list(self._selected_existing_rows):
+            src = os.path.join(src_path, norm)
+            if not os.path.exists(src):
+                try:
+                    for entry in os.listdir(src_path):
+                        if entry.lower() == norm or norm in entry.lower():
+                            src = os.path.join(src_path, entry)
+                            break
+                except Exception:
+                    pass
+            if not os.path.exists(src):
+                failed.append(norm)
+                continue
+            dst_file = os.path.join(dst, os.path.basename(src))
+            if os.path.exists(dst_file):
+                failed.append(f"{os.path.basename(src)} already exists in destination")
+                continue
+            try:
+                shutil.move(src, dst)
+                moved.append(os.path.basename(src))
+                frame = self._existing_download_rows.pop(norm, None)
+                if frame:
+                    self.downloads_layout.removeWidget(frame)
+                    frame.deleteLater()
+                self._selected_existing_rows.discard(norm)
+            except Exception as exc:
+                failed.append(f"{os.path.basename(src)}: {exc}")
+
+        if moved:
+            self._update_downloads_count()
+        if failed:
+            QMessageBox.warning(self, "Move Errors", "\n".join(failed))
 
     def _apply_theme(self) -> None:
         self.setStyleSheet(get_stylesheet(self._dark))
