@@ -5,7 +5,13 @@ import os
 from typing import Any
 
 from project.backend.category_handler import get_subcategories
-from project.gui.types import _SIZE_RE, _SIZE_UNITS, DEFAULT_SETTINGS, SETTINGS_FILE
+from project.gui.types import (
+    _SIZE_RE,
+    _SIZE_UNITS,
+    DEFAULT_SETTINGS,
+    SEARCH_HISTORY_FILE,
+    SETTINGS_FILE,
+)
 
 
 def load_settings() -> dict[str, Any]:
@@ -23,6 +29,27 @@ def save_settings(settings: dict[str, Any]) -> None:
     try:
         with open(SETTINGS_FILE, "w") as fh:
             json.dump(settings, fh, indent=2)
+    except Exception:
+        pass
+
+
+def load_search_history(limit: int = 20) -> list[str]:
+    if not os.path.exists(SEARCH_HISTORY_FILE):
+        return []
+    try:
+        with open(SEARCH_HISTORY_FILE) as fh:
+            data = json.load(fh)
+        if isinstance(data, list):
+            return [str(item) for item in data if item][:limit]
+    except Exception:
+        pass
+    return []
+
+
+def save_search_history(history: list[str]) -> None:
+    try:
+        with open(SEARCH_HISTORY_FILE, "w") as fh:
+            json.dump(history, fh, indent=2)
     except Exception:
         pass
 

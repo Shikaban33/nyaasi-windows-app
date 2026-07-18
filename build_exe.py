@@ -1,8 +1,11 @@
 """Build script to create Windows executable using PyInstaller."""
 import PyInstaller.__main__
 import os
+import shutil
 import sys
 import urllib.request
+
+VERSION = 'V1.1.2'
 
 
 def ensure_icon():
@@ -11,7 +14,6 @@ def ensure_icon():
     if os.path.exists(icon_path):
         return icon_path
 
-    # Look for custom anime images
     image_extensions = ['.png', '.jpg', '.jpeg', '.webp', '.bmp']
     custom_images = [f for f in os.listdir('.') if any(f.lower().endswith(ext) for ext in image_extensions)]
 
@@ -21,23 +23,21 @@ def ensure_icon():
         try:
             from PIL import Image
             img = Image.open(img_file)
-            # Resize to square if needed
             if img.width != img.height:
                 size = min(img.width, img.height)
                 left = (img.width - size) // 2
                 top = (img.height - size) // 2
                 img = img.crop((left, top, left + size, top + size))
             img = img.resize((256, 256), Image.Resampling.LANCZOS)
-            # All Windows standard icon sizes for crisp display at any zoom level
             img.save(icon_path, format='ICO', sizes=[
-                (256, 256),  # Extra large icons
-                (128, 128),  # Large icons
-                (96, 96),    # Large icons (alternative)
-                (64, 64),    # Medium icons
-                (48, 48),    # Medium icons (alternative)
-                (32, 32),    # Small icons
-                (24, 24),    # Details view
-                (16, 16),    # List view / taskbar small
+                (256, 256),
+                (128, 128),
+                (96, 96),
+                (64, 64),
+                (48, 48),
+                (32, 32),
+                (24, 24),
+                (16, 16)
             ])
             print(f"✓ Created {icon_path} from {img_file}")
             return icon_path
@@ -47,7 +47,6 @@ def ensure_icon():
         except Exception as e:
             print(f"Could not convert image: {e}")
 
-    # Fallback: download default anime icon
     print("No custom image found. Downloading default anime icon...")
     try:
         icon_url = "https://icons.iconarchive.com/icons/icons8/windows-8/256/Anime-icon.png"
@@ -69,26 +68,22 @@ def ensure_icon():
 
 def build():
     """Build the executable."""
-    # Ensure PyInstaller is installed
     try:
         import PyInstaller
     except ImportError:
         print("Installing PyInstaller...")
         os.system("uv add pyinstaller")
 
-    # Get or create icon
     icon_path = ensure_icon()
 
-    # Build arguments
     args = [
-        "project/gui/gui.py",                # Entry point (gui submodule)
-        "--name=NyaaTorrent",                # App name
-        "--onefile",                         # Single exe file
-        "--windowed",                        # No console window
-        "--noconfirm",                       # Overwrite existing
-        "--clean",                           # Clean build
+        "project/gui/gui.py",
+        f"--name=NyaaTorrent_{VERSION}",
+        "--onefile",
+        "--windowed",
+        "--noconfirm",
+        "--clean",
 
-        # Include project modules
         "--add-data=project/__init__.py;project",
         "--add-data=project/backend/__init__.py;project/backend",
         "--add-data=project/backend/mappings.py;project/backend",
@@ -100,7 +95,6 @@ def build():
         "--add-data=project/gui/gui.py;project/gui",
         "--add-data=project/gui/task_manager.py;project/gui",
 
-        # Hidden imports for project modules
         "--hidden-import=project.gui.styles",
         "--hidden-import=project.gui.utils",
         "--hidden-import=project.gui.types",
@@ -110,7 +104,6 @@ def build():
         "--hidden-import=project.backend.category_handler",
         "--hidden-import=project.backend.nyaasi_handler",
         "--hidden-import=project.backend.torrent_service",
-        # Hidden imports for external packages
         "--hidden-import=libtorrent",
         "--hidden-import=nyaapy",
         "--hidden-import=nyaapy.nyaasi.nyaa",
@@ -120,24 +113,30 @@ def build():
         "--hidden-import=lxml",
         "--hidden-import=urllib3",
 
-        # Exclude PySide6 internal deployment scripts
         "--exclude-module=PySide6.scripts.deploy_lib",
         "--exclude-module=PySide6.scripts",
-        # Collect Qt binaries and platform plugins only
         "--collect-binaries=PySide6",
         "--collect-data=PySide6",
         "--collect-all=nyaapy",
         "--collect-all=requests",
     ]
 
-    # Add icon if available
     if icon_path and os.path.exists(icon_path):
         args.append(f"--icon={icon_path}")
+        args.append(f"--add-data={icon_path};.")
         print(f"Using icon: {icon_path}")
 
     print("Building executable...")
     PyInstaller.__main__.run(args)
-    print(f"\nDone! Executable at: dist/NyaaTorrent.exe")
+
+    src = os.path.join("dist", f"NyaaTorrent_{VERSION}.exe")
+    dst = os.path.join("dist", "NyaaTorrent.exe")
+    if os.path.exists(src):
+        shutil.copy2(src, dst)
+        print(f"\nDone! Executable at: {src}")
+        print(f"Copied stable shortcut target to: {dst}")
+    else:
+        print(f"\nDone! Executable at: {src}")
 
 
 if __name__ == "__main__":

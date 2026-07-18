@@ -1,3 +1,5 @@
+.PHONY: run run_ui sync setup build fix clean
+
 run:
 	uv run python -m project.app
 run_ui:

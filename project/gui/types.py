@@ -5,6 +5,9 @@ import re
 from typing import Any
 
 SETTINGS_FILE = os.path.join(os.path.expanduser("~"), ".nyaatorrent_settings.json")
+SEARCH_HISTORY_FILE = os.path.join(
+    os.path.expanduser("~"), ".nyaatorrent_search_history.json"
+)
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "theme": "dark",

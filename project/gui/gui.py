@@ -5,12 +5,13 @@ import shutil
 import sys
 from typing import Any
 
-from PySide6.QtCore import QSize, Qt, QTimer
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QEvent, QObject, QSize, QStringListModel, Qt, QTimer
+from PySide6.QtGui import QFont, QIcon, QResizeEvent
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QCompleter,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -49,23 +50,66 @@ from project.gui.types import CONCURRENT_DOWNLOADS
 from project.gui.utils import (
     _name_to_key,
     _sub_id_for_name,
+    load_search_history,
     load_settings,
     parse_size_mib,
     safe_int,
+    save_search_history,
     save_settings,
     truncate,
 )
 
 
+def _resource_path(filename: str) -> str:
+    if hasattr(sys, "_MEIPASS"):
+        return os.path.join(sys._MEIPASS, filename)
+    return os.path.join(os.path.dirname(__file__), "..", "..", filename)
+
+
+class ElidingLabel(QLabel):
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._full_text = text
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setMinimumWidth(0)
+
+    def setText(self, text: str) -> None:
+        self._full_text = text
+        self._update_elided_text()
+
+    def minimumSizeHint(self) -> QSize:
+        hint = super().minimumSizeHint()
+        return QSize(0, hint.height())
+
+    def sizeHint(self) -> QSize:
+        return QSize(0, super().sizeHint().height())
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._update_elided_text()
+
+    def _update_elided_text(self) -> None:
+        if not self._full_text:
+            super().setText("")
+            return
+        metrics = self.fontMetrics()
+        elided = metrics.elidedText(
+            self._full_text, Qt.TextElideMode.ElideRight, self.width()
+        )
+        super().setText(elided)
+
+
 class NyaaApp(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
+        self.setWindowIcon(QIcon(_resource_path("icon.ico")))
         self.settings = load_settings()
         self._dark = self.settings["theme"] == "dark"
         self.active_downloads: dict[int, dict[str, Any]] = {}
         self._pending_magnet: set[str] = set()
         self._existing_download_rows: dict[str, QFrame] = {}
         self._selected_existing_rows: set[str] = set()
+        self._selected_active_ids: set[int] = set()
         self._search_task_ids: set[object] = set()
 
         self.download_counter = 0
@@ -75,6 +119,7 @@ class NyaaApp(QMainWindow):
         self._pending_deletes: dict[object, tuple[str, QFrame | None]] = {}
         self.result_widgets: list[QWidget] = []
         self._last_results: list = []
+        self.search_history: list[str] = load_search_history()
         self.sort_ascending = self.settings["sort_ascending"]
         self.categories = get_categories()
         self.category_names = get_categories_names()
@@ -199,8 +244,19 @@ class NyaaApp(QMainWindow):
         ctrl_layout.setSpacing(8)
 
         self.keyword_entry = QLineEdit()
+        self.keyword_entry.setFixedHeight(36)
         self.keyword_entry.setPlaceholderText("Search anime, movies, music...")
         self.keyword_entry.returnPressed.connect(self._search)
+        self.keyword_entry.installEventFilter(self)
+
+        self._history_model = QStringListModel(self.search_history)
+        self._history_completer = QCompleter(self._history_model, self)
+        self._history_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self._history_completer.setCompletionMode(
+            QCompleter.CompletionMode.UnfilteredPopupCompletion
+        )
+        self._history_completer.activated[str].connect(self._on_history_select)
+        self.keyword_entry.setCompleter(self._history_completer)
         ctrl_layout.addWidget(self.keyword_entry, stretch=1)
 
         self.category_box = QComboBox()
@@ -318,11 +374,11 @@ class NyaaApp(QMainWindow):
         refresh_btn.clicked.connect(self._refresh_downloads_scan)
         path_bar.addWidget(refresh_btn)
 
-        del_all_btn = QPushButton("Delete All")
-        del_all_btn.setFixedHeight(36)
-        del_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        del_all_btn.clicked.connect(self._delete_all_downloads)
-        path_bar.addWidget(del_all_btn)
+        delete_btn = QPushButton("Delete")
+        delete_btn.setFixedHeight(36)
+        delete_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        delete_btn.clicked.connect(self._delete_selected_downloads)
+        path_bar.addWidget(delete_btn)
 
         move_btn = QPushButton("Move Selected")
         move_btn.setFixedHeight(36)
@@ -463,7 +519,7 @@ class NyaaApp(QMainWindow):
         info = QVBoxLayout()
         info.setSpacing(2)
 
-        title = QLabel(truncate(name, 60))
+        title = ElidingLabel(name)
         title.setFont(QFont(FONT_FAMILY, 14, QFont.Weight.Bold))
         title.setStyleSheet("background: transparent;")
         title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -497,18 +553,6 @@ class NyaaApp(QMainWindow):
         prog_box.addWidget(pct_lbl)
         layout.addLayout(prog_box)
 
-        del_btn = QPushButton("Delete")
-        del_btn.setFixedSize(80, 32)
-        del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        del_btn.setStyleSheet(
-            f"QPushButton {{ background-color: {COLORS['danger']}; color: white; border-radius: 6px; font-size: 11px; padding: 2px 8px; }}"
-            f"QPushButton:hover {{ background-color: {COLORS['d_hover']}; }}"
-        )
-        del_btn.clicked.connect(
-            lambda _checked, n=name, f=row: self._delete_download(n, f)
-        )
-        layout.addWidget(del_btn)
-
         self._existing_download_rows[norm] = row
         self.downloads_layout.insertWidget(self.downloads_layout.count() - 1, row)
 
@@ -517,6 +561,12 @@ class NyaaApp(QMainWindow):
             self._selected_existing_rows.add(norm)
         else:
             self._selected_existing_rows.discard(norm)
+
+    def _on_active_select(self, dl_id: int, state: int) -> None:
+        if state == Qt.CheckState.Checked.value:
+            self._selected_active_ids.add(dl_id)
+        else:
+            self._selected_active_ids.discard(dl_id)
 
     def _move_selected_downloads(self) -> None:
         if not self._selected_existing_rows:
@@ -673,7 +723,7 @@ class NyaaApp(QMainWindow):
 
     def _search(self) -> None:
         self._clear_results()
-        keyword = self.keyword_entry.text()
+        keyword = self.keyword_entry.text().strip()
         cat_name = self.category_box.currentText()
         _, cat_id = self._resolve_category(cat_name)
         sub_id = _sub_id_for_name(cat_id, self.subcategory_box.currentText())
@@ -681,11 +731,41 @@ class NyaaApp(QMainWindow):
             limit = int(self.limit_box.currentText())
         except ValueError:
             limit = 20
+        if keyword:
+            self._add_search_history(keyword)
         self.results_count.setText("Searching...")
         self._search_counter += 1
         task_id = f"search:{self._search_counter}"
         self._search_task_ids.add(task_id)
         self.tasks.submit_search(task_id, cat_id, sub_id, keyword, limit)
+
+    def _add_search_history(self, keyword: str) -> None:
+        keyword = keyword.strip()
+        if not keyword:
+            return
+        if keyword in self.search_history:
+            self.search_history.remove(keyword)
+        self.search_history.insert(0, keyword)
+        self.search_history = self.search_history[:20]
+        save_search_history(self.search_history)
+        self._refresh_search_history_ui()
+
+    def _refresh_search_history_ui(self) -> None:
+        if not hasattr(self, "_history_model"):
+            return
+        self._history_model.setStringList(self.search_history)
+
+    def _on_history_select(self, text: str) -> None:
+        if not text:
+            return
+        self.keyword_entry.setText(text)
+        self._search()
+
+    def _clear_search_history(self) -> None:
+        self.search_history.clear()
+        save_search_history(self.search_history)
+        self._refresh_search_history_ui()
+        self.keyword_entry.clear()
 
     def _on_search_error(self, msg: str) -> None:
         self.results_count.setText(f"Error: {msg}")
@@ -711,6 +791,7 @@ class NyaaApp(QMainWindow):
                     for dl_id, dl in list(self.active_downloads.items()):
                         if dl.get("frame") is frame:
                             self.active_downloads.pop(dl_id, None)
+                            self._selected_active_ids.discard(dl_id)
                             break
 
                 self._update_downloads_count()
@@ -752,19 +833,6 @@ class NyaaApp(QMainWindow):
                 if sb:
                     sb.hide()
 
-                db = dl.get("del_btn")
-                if db:
-                    try:
-                        db.clicked.disconnect()
-                    except Exception:
-                        pass
-                    db.show()
-                    db.clicked.connect(
-                        lambda _checked, n=dl["name"], f=dl["frame"]: (
-                            self._delete_download(n, f)
-                        )
-                    )
-
             self._update_downloads_count()
 
     def _on_task_error(self, task_type: str, task_id: object, msg: str) -> None:
@@ -804,6 +872,7 @@ class NyaaApp(QMainWindow):
                     for dl_id, dl in list(self.active_downloads.items()):
                         if dl.get("frame") is frame:
                             self.active_downloads.pop(dl_id, None)
+                            self._selected_active_ids.discard(dl_id)
                             break
                     self._update_downloads_count()
                 else:
@@ -880,10 +949,12 @@ class NyaaApp(QMainWindow):
             layout.setSpacing(6)
 
             top = QHBoxLayout()
-            name_lbl = QLabel(truncate(r.name, 120))
-            name_lbl.setWordWrap(True)
+            name_lbl = ElidingLabel(r.name)
             name_lbl.setFont(QFont(FONT_FAMILY, 13, QFont.Weight.Bold))
             name_lbl.setStyleSheet("background: transparent;")
+            name_lbl.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse
+            )
             top.addWidget(name_lbl, stretch=1)
 
             magnet = getattr(r, "magnet", "")
@@ -992,7 +1063,7 @@ class NyaaApp(QMainWindow):
         self.download_counter += 1
         dl_id = self.download_counter
 
-        item = self._build_download_row(name)
+        item = self._build_download_row(name, dl_id)
         self.downloads_layout.insertWidget(0, item)
 
         self.active_downloads[dl_id] = {
@@ -1001,7 +1072,7 @@ class NyaaApp(QMainWindow):
             "progress_bar": item.progress_bar,
             "pct_label": item.pct_label,
             "stop_btn": item.stop_btn,
-            "del_btn": item.del_btn,
+            "chk": item.chk,
             "name": name,
             "magnet": magnet,
             "completed": False,
@@ -1022,7 +1093,7 @@ class NyaaApp(QMainWindow):
 
         self.tasks.submit_download(dl_id, magnet, path)
 
-    def _build_download_row(self, name: str) -> QFrame:
+    def _build_download_row(self, name: str, dl_id: int) -> QFrame:
         row = QFrame()
         row.setProperty("row_kind", "active")
         row.setFrameShape(QFrame.Shape.NoFrame)
@@ -1036,6 +1107,14 @@ class NyaaApp(QMainWindow):
         layout.setContentsMargins(14, 8, 14, 8)
         layout.setSpacing(10)
 
+        chk = QCheckBox()
+        chk.setChecked(dl_id in self._selected_active_ids)
+        chk.setStyleSheet("background: transparent;")
+        chk.stateChanged.connect(
+            lambda state, did=dl_id: self._on_active_select(did, state)
+        )
+        layout.addWidget(chk)
+
         icon = QLabel("FILE")
         icon_bg = "#2A2A3C" if self._dark else "#E2E2E8"
         icon.setStyleSheet(
@@ -1047,7 +1126,7 @@ class NyaaApp(QMainWindow):
 
         info = QVBoxLayout()
         info.setSpacing(2)
-        title = QLabel(truncate(name, 60))
+        title = ElidingLabel(name)
         title.setFont(QFont(FONT_FAMILY, 14, QFont.Weight.Bold))
         title.setStyleSheet("background: transparent;")
         title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -1088,21 +1167,11 @@ class NyaaApp(QMainWindow):
         )
         layout.addWidget(stop_btn)
 
-        del_btn = QPushButton("Delete")
-        del_btn.setFixedSize(80, 32)
-        del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        del_btn.setStyleSheet(
-            f"QPushButton {{ background-color: {COLORS['danger']}; color: white; border-radius: 6px; font-size: 11px; padding: 2px 8px; }}"
-            f"QPushButton:hover {{ background-color: {COLORS['d_hover']}; }}"
-        )
-        del_btn.hide()
-        layout.addWidget(del_btn)
-
         row.meta_label = meta
         row.progress_bar = prog_bar
         row.pct_label = pct_lbl
         row.stop_btn = stop_btn
-        row.del_btn = del_btn
+        row.chk = chk
         return row
 
     def _set_download_status(self, dl_id: int, text: str, color: str) -> None:
@@ -1146,22 +1215,25 @@ class NyaaApp(QMainWindow):
             self._remove_existing_row_ref(frame)
             self.downloads_layout.removeWidget(frame)
             frame.deleteLater()
+        self._selected_active_ids.discard(dl_id)
         self._update_downloads_count()
 
-    def _delete_download(self, name: str, frame: QFrame | None = None) -> None:
+    def _delete_download(
+        self, name: str, frame: QFrame | None = None, skip_confirm: bool = False
+    ) -> None:
         path = self.path_entry.text().strip()
         if not path:
             path = os.path.join(os.path.expanduser("~"), "Downloads")
         target = os.path.join(path, name)
-        reply = QMessageBox.question(
-            self,
-            "Confirm Delete",
-            f"Delete '{name}' from disk?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
-            return
-        # Resolve actual path (handle name mismatches)
+        if not skip_confirm:
+            reply = QMessageBox.question(
+                self,
+                "Confirm Delete",
+                f"Delete '{name}' from disk?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
         actual = target
         if not os.path.exists(actual):
             try:
@@ -1186,44 +1258,45 @@ class NyaaApp(QMainWindow):
         self._pending_deletes[del_id] = (name, frame)
         self.tasks.submit_delete(del_id, actual)
 
-    def _delete_all_downloads(self) -> None:
-        path = self.path_entry.text().strip()
-        if not path:
-            path = os.path.join(os.path.expanduser("~"), "Downloads")
-
-        rows_to_delete: list[tuple[str, QFrame]] = []
-        for norm, frame in list(self._existing_download_rows.items()):
-            # Resolve actual file/folder path from normalized name
-            actual = os.path.join(path, norm)
-            if not os.path.exists(actual):
-                try:
-                    for entry in os.listdir(path):
-                        if entry.lower() == norm or norm in entry.lower():
-                            actual = os.path.join(path, entry)
-                            break
-                except Exception:
-                    pass
-            if os.path.exists(actual):
-                rows_to_delete.append((actual, frame))
-
-        if not rows_to_delete:
+    def _delete_selected_downloads(self) -> None:
+        existing = [
+            (norm, frame)
+            for norm, frame in list(self._existing_download_rows.items())
+            if norm in self._selected_existing_rows
+        ]
+        active = [
+            (dl_id, dl)
+            for dl_id, dl in list(self.active_downloads.items())
+            if dl_id in self._selected_active_ids
+        ]
+        total = len(existing) + len(active)
+        if total == 0:
             return
 
         reply = QMessageBox.question(
             self,
-            "Confirm Delete All",
-            f"Delete {len(rows_to_delete)} completed item(s) from disk?",
+            "Confirm Delete",
+            f"Delete {total} selected item(s)?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
 
-        for actual_path, frame in rows_to_delete:
-            self._delete_counter += 1
-            del_id = f"delete:{self._delete_counter}"
-            name = os.path.basename(actual_path)
-            self._pending_deletes[del_id] = (name, frame)
-            self.tasks.submit_delete(del_id, actual_path)
+        for norm, frame in existing:
+            self._delete_download(norm, frame, skip_confirm=True)
+            self._selected_existing_rows.discard(norm)
+
+        for dl_id, dl in active:
+            if dl.get("completed"):
+                frame = dl.get("frame")
+                self._delete_download(dl["name"], frame, skip_confirm=True)
+            else:
+                self.tasks.cancel_download(dl_id)
+                sb = dl.get("stop_btn")
+                if sb:
+                    sb.setEnabled(False)
+                self._set_download_status(dl_id, "Cancelling...", COLORS["danger"])
+            self._selected_active_ids.discard(dl_id)
 
     def _cancel_all_downloads(self) -> None:
         active = [
@@ -1242,6 +1315,19 @@ class NyaaApp(QMainWindow):
                 if sb:
                     sb.setEnabled(False)
                 self._set_download_status(dl_id, "Cancelling...", COLORS["danger"])
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if (
+            watched is self.keyword_entry
+            and event.type() == QEvent.Type.MouseButtonPress
+            and self.search_history
+        ):
+            QTimer.singleShot(0, self._show_history_popup)
+        return super().eventFilter(watched, event)
+
+    def _show_history_popup(self) -> None:
+        self._history_completer.setCompletionPrefix("")
+        self._history_completer.complete()
 
     def closeEvent(self, event) -> None:
         self.torrent_service.shutdown()
