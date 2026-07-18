@@ -20,7 +20,7 @@ A lightweight, cross-platform desktop client for browsing and downloading torren
 - **Dark & Light Themes** — Toggle between dark and light mode at any time.
 - **System Tray Icon** — Runs in the background with a tray icon.
 - **Concurrent Downloads** — Control how many torrents download simultaneously.
-- **Single Executable** — Build a standalone `.exe` with PyInstaller.
+- **Single Executable** — Build a standalone `.exe` by running build_exe.py file.
 
 ## Screenshots
 
