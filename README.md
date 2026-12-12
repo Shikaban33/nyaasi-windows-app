@@ -13,14 +13,13 @@ A lightweight, cross-platform desktop client for browsing and downloading torren
 ## Features
 
 - **Search Nyaa.si** — Browse torrents by category and subcategory with real-time search.
-- **Download Management** — Active downloads with progress bars, pause/resume, and cancel support.
+- **Download Management** — Active downloads with progress bars and cancel support.
 - **Existing Downloads** — Auto-detects files already in your download folder.
 - **Multi-Select Actions** — Select multiple downloads with checkboxes to move or delete in bulk.
 - **Search History** — Recent searches are saved locally and accessible via a dropdown.
 - **Dark & Light Themes** — Toggle between dark and light mode at any time.
-- **System Tray Icon** — Runs in the background with a tray icon.
 - **Concurrent Downloads** — Control how many torrents download simultaneously.
-- **Single Executable** — Build a standalone `.exe` by running build_exe.py file.
+- **Single Executable** — Build a standalone `.exe` with `make build`.
 
 ## Screenshots
 
@@ -55,7 +54,7 @@ You don't need to install Python yourself: if you don't have a suitable version,
 ## Running the App
 
 ```bash
-make run          # or: uv run python -m project.gui.gui
+make run          # or: uv run nyaatorrent
 ```
 
 ## Development Commands
@@ -78,30 +77,35 @@ make build
 ```
 
 The output will be in `dist/`:
-- `NyaaTorrent_V1.1.1.exe` — Versioned build
+- `NyaaTorrent_V<version>.exe` — Versioned build (version comes from `pyproject.toml`)
 - `NyaaTorrent.exe` — Stable filename for shortcuts
 
 ## Project Structure
 
 ```
 nyaasi-windows-app/
-├── project/
-│   ├── gui/
-│   │   ├── gui.py              # Main application window
-│   │   ├── task_manager.py     # QThreadPool task scheduler
-│   │   ├── styles.py           # Theme and stylesheet definitions
-│   │   ├── types.py            # Constants and defaults
-│   │   └── utils.py            # Settings and history helpers
-│   ├── backend/
-│   │   ├── nyaasi_handler.py   # Nyaa.si search API
-│   │   ├── torrent_service.py  # libtorrent session manager
-│   │   └── category_handler.py # Category/subcategory mappings
-│   └── __init__.py
-├── docs/images/                # Screenshots for README
-├── build_exe.py                # PyInstaller build script
-├── Makefile                    # Common development tasks
-├── pyproject.toml              # Dependencies and metadata
-└── README.md                   # This file
+├── nyaatorrent/                 # The application package
+│   ├── __main__.py              # `python -m nyaatorrent`
+│   ├── app.py                   # Entry point (creates the Qt app and window)
+│   ├── assets/                  # App icon
+│   ├── backend/                 # Non-GUI logic
+│   │   ├── categories.py        # Nyaa.si categories and subcategories
+│   │   ├── models.py            # SearchResult data model
+│   │   ├── search.py            # Nyaa.si search
+│   │   └── torrent_service.py   # libtorrent session and downloads
+│   └── gui/                     # PySide6 user interface
+│       ├── main_window.py       # Main window: search and downloads pages
+│       ├── widgets.py           # Result cards and download rows
+│       ├── task_manager.py      # Background jobs on Qt thread pools
+│       ├── settings.py          # Settings/search history files and defaults
+│       ├── styles.py            # Colors and stylesheet
+│       └── utils.py             # Formatting and parsing helpers
+├── scripts/
+│   └── build_exe.py             # PyInstaller build script
+├── docs/images/                 # Screenshots for README
+├── Makefile                     # Common development tasks
+├── pyproject.toml               # Dependencies, metadata and tool config
+└── README.md
 ```
 
 ## Configuration

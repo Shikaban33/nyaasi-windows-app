@@ -1,3 +1,5 @@
+"""Background jobs (search, download, delete) run on Qt thread pools."""
+
 from __future__ import annotations
 
 import os
@@ -10,11 +12,9 @@ from typing import Any
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal
 
-from project.backend.nyaasi_handler import search_by_category
-from project.backend.torrent_service import (
-    DownloadCancelledError,
-    TorrentService,
-)
+from nyaatorrent.backend.search import search
+from nyaatorrent.backend.torrent_service import DownloadCancelledError, TorrentService
+from nyaatorrent.gui.utils import format_eta
 
 
 class TaskSignals(QObject):
@@ -56,7 +56,7 @@ class SearchJob(BaseTask):
     def run(self) -> None:
         self.signals.started.emit(self.task_type, self.task_id)
         try:
-            result = search_by_category(
+            result = search(
                 self.cat_id,
                 self.sub_id,
                 self.keyword,
@@ -151,7 +151,7 @@ class DownloadJob(BaseTask):
                 downloaded = st["total_done"]
                 rate = st["download_rate"]
                 if rate > 0 and total_size >= downloaded:
-                    eta = _format_eta((total_size - downloaded) / rate)
+                    eta = format_eta((total_size - downloaded) / rate)
                 else:
                     eta = "∞"
 
@@ -193,15 +193,6 @@ class DownloadJob(BaseTask):
                 self.torrent_service.remove(torrent_id)
         finally:
             self.signals.finished.emit(self.task_type, self.task_id)
-
-
-def _format_eta(seconds: float) -> str:
-    seconds = int(seconds)
-    hours, rem = divmod(seconds, 3600)
-    minutes, secs = divmod(rem, 60)
-    if hours:
-        return f"{hours}h {minutes}m"
-    return f"{minutes}m {secs}s"
 
 
 class TaskManager(QObject):

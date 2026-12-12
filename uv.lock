@@ -204,6 +204,39 @@ wheels = [
 ]
 
 [[package]]
+name = "nyaatorrent"
+version = "1.1.2"
+source = { editable = "." }
+dependencies = [
+    { name = "libtorrent" },
+    { name = "nyaapy" },
+    { name = "pydantic" },
+    { name = "pyside6" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pillow" },
+    { name = "pyinstaller" },
+    { name = "ruff" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "libtorrent", specifier = ">=2.0.13" },
+    { name = "nyaapy", specifier = ">=0.7" },
+    { name = "pydantic", specifier = ">=2.13.4" },
+    { name = "pyside6", specifier = ">=6.11.1" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pillow", specifier = ">=12.2.0" },
+    { name = "pyinstaller", specifier = ">=6.20.0" },
+    { name = "ruff", specifier = ">=0.15.16" },
+]
+
+[[package]]
 name = "packaging"
 version = "26.2"
 source = { registry = "https://pypi.org/simple" }
@@ -289,39 +322,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/ba/13/306d275efd3a3453f72114b7431c877d10b1154014c1ebbedd067770d629/pillow-12.2.0-cp314-cp314t-win_amd64.whl", hash = "sha256:6562ace0d3fb5f20ed7290f1f929cae41b25ae29528f2af1722966a0a02e2aa1", size = 7225152, upload-time = "2026-04-01T14:45:50.032Z" },
     { url = "https://files.pythonhosted.org/packages/ff/6e/cf826fae916b8658848d7b9f38d88da6396895c676e8086fc0988073aaf8/pillow-12.2.0-cp314-cp314t-win_arm64.whl", hash = "sha256:aa88ccfe4e32d362816319ed727a004423aab09c5cea43c01a4b435643fa34eb", size = 2556579, upload-time = "2026-04-01T14:45:52.529Z" },
 ]
-
-[[package]]
-name = "project"
-version = "0.1.0"
-source = { virtual = "." }
-dependencies = [
-    { name = "libtorrent" },
-    { name = "nyaapy" },
-    { name = "pillow" },
-    { name = "pydantic" },
-    { name = "pyinstaller" },
-    { name = "pyside6" },
-    { name = "requests" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "ruff" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "libtorrent", specifier = ">=2.0.13" },
-    { name = "nyaapy", specifier = ">=0.7" },
-    { name = "pillow", specifier = ">=12.2.0" },
-    { name = "pydantic", specifier = ">=2.13.4" },
-    { name = "pyinstaller", specifier = ">=6.20.0" },
-    { name = "pyside6", specifier = ">=6.11.1" },
-    { name = "requests", specifier = ">=2.34.2" },
-]
-
-[package.metadata.requires-dev]
-dev = [{ name = "ruff", specifier = ">=0.15.16" }]
 
 [[package]]
 name = "pydantic"

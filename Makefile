@@ -21,7 +21,7 @@ setup:
 	@echo "Setup complete! Start the app with: make run"
 
 run:
-	uv run python -m project.gui.gui
+	uv run nyaatorrent
 
 run_ui: run
 
@@ -29,18 +29,18 @@ sync:
 	uv sync
 
 build:
-	uv run python build_exe.py
+	uv run python scripts/build_exe.py
 
 fix:
 	@echo "Formatting code..."
-	uv run ruff format project/
+	uv run ruff format .
 	@echo "Sorting imports..."
-	uv run ruff check --select I --fix project/
+	uv run ruff check --select I --fix .
 	@echo "Done! Code is beautified ✨"
 
 clean:
 	@echo "Cleaning build artifacts..."
 	uv cache clean
 	rm -rf build/ dist/ *.spec __pycache__/ .pytest_cache/
-	find project -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
+	find nyaatorrent scripts -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
 	@echo "Clean! 🧹"

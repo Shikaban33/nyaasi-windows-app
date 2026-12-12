@@ -1,7 +1,9 @@
 from pydantic import BaseModel
 
 
-class NyasiiResponse(BaseModel):
+class SearchResult(BaseModel):
+    """One torrent from a Nyaa.si search."""
+
     name: str
     category: str
     size: str

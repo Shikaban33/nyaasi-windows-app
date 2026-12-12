@@ -35,12 +35,12 @@ COLORS = {
     "row_light": "#F5F5FA",
     "row_alt_dark": "#252536",
     "row_alt_light": "#EBEBF5",
+    "icon_bg_dark": "#2A2A3C",
+    "icon_bg_light": "#E2E2E8",
 }
 
 # ── layout / misc constants ─────────────────────────────────────────────────
 
-SORT_OPTIONS = ["Default", "Size", "Seeders", "Leechers"]
-LIMIT_OPTIONS = ["10", "20", "50", "100"]
 FONT_FAMILY = "Consolas"
 SIDEBAR_W = 200
 
@@ -48,18 +48,24 @@ SIDEBAR_W = 200
 # ── helpers ──────────────────────────────────────────────────────────────────
 
 
-def get_row_bg(dark: bool) -> str:
-    return COLORS["row_dark"] if dark else COLORS["row_light"]
+def themed(name: str, dark: bool) -> str:
+    """Return the dark or light variant of a color, e.g. themed("row", True)."""
+    return COLORS[f"{name}_dark" if dark else f"{name}_light"]
+
+
+def row_style(dark: bool) -> str:
+    """Stylesheet for the rounded rows/cards used in result and download lists."""
+    return f"background-color: {themed('row', dark)}; border: none; border-radius: 8px;"
 
 
 def get_stylesheet(dark: bool) -> str:
     """Return the application stylesheet for the given theme."""
-    bg = COLORS["bg_dark"] if dark else COLORS["bg_light"]
-    text = COLORS["text_dark"] if dark else COLORS["text_light"]
-    muted = COLORS["muted_dark"] if dark else COLORS["muted_light"]
-    card = COLORS["card_dark"] if dark else COLORS["card_light"]
-    border = COLORS["border_dark"] if dark else COLORS["border_light"]
-    hover = COLORS["hover_dark"] if dark else COLORS["hover_light"]
+    bg = themed("bg", dark)
+    text = themed("text", dark)
+    muted = themed("muted", dark)
+    card = themed("card", dark)
+    border = themed("border", dark)
+    hover = themed("hover", dark)
     primary = COLORS["primary"]
     p_hover = COLORS["p_hover"]
 

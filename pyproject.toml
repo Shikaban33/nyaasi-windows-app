@@ -1,18 +1,40 @@
 [project]
-name = "project"
-version = "0.1.0"
+name = "nyaatorrent"
+version = "1.1.2"
+description = "Windows desktop app for searching Nyaa.si and downloading torrents."
+readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "libtorrent>=2.0.13",
     "nyaapy>=0.7",
-    "pillow>=12.2.0",
     "pydantic>=2.13.4",
-    "pyinstaller>=6.20.0",
     "pyside6>=6.11.1",
-    "requests>=2.34.2",
 ]
+
+[project.scripts]
+nyaatorrent = "nyaatorrent.app:main"
 
 [dependency-groups]
 dev = [
+    "pillow>=12.2.0",
+    "pyinstaller>=6.20.0",
     "ruff>=0.15.16",
 ]
+
+[build-system]
+requires = ["uv_build>=0.11.19,<0.12"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+# Flat layout: the package lives at ./nyaatorrent instead of ./src/nyaatorrent
+module-root = ""
+
+[tool.ruff]
+line-length = 88
+
+[tool.ruff.lint]
+# pycodestyle, pyflakes, isort, bugbear, pyupgrade
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["nyaatorrent"]
