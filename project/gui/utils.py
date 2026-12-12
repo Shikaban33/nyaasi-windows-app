@@ -14,11 +14,24 @@ from project.gui.types import (
 )
 
 
+def _write_json(path: str, data: Any) -> None:
+    """Write JSON atomically so a crash mid-write can't corrupt the file."""
+    tmp = f"{path}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
 def load_settings() -> dict[str, Any]:
     if os.path.exists(SETTINGS_FILE):
         try:
-            with open(SETTINGS_FILE) as fh:
-                return {**DEFAULT_SETTINGS, **json.load(fh)}
+            with open(SETTINGS_FILE, encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                return {**DEFAULT_SETTINGS, **data}
         except Exception:
             pass
     save_settings(DEFAULT_SETTINGS)
@@ -26,18 +39,14 @@ def load_settings() -> dict[str, Any]:
 
 
 def save_settings(settings: dict[str, Any]) -> None:
-    try:
-        with open(SETTINGS_FILE, "w") as fh:
-            json.dump(settings, fh, indent=2)
-    except Exception:
-        pass
+    _write_json(SETTINGS_FILE, settings)
 
 
 def load_search_history(limit: int = 20) -> list[str]:
     if not os.path.exists(SEARCH_HISTORY_FILE):
         return []
     try:
-        with open(SEARCH_HISTORY_FILE) as fh:
+        with open(SEARCH_HISTORY_FILE, encoding="utf-8") as fh:
             data = json.load(fh)
         if isinstance(data, list):
             return [str(item) for item in data if item][:limit]
@@ -47,11 +56,7 @@ def load_search_history(limit: int = 20) -> list[str]:
 
 
 def save_search_history(history: list[str]) -> None:
-    try:
-        with open(SEARCH_HISTORY_FILE, "w") as fh:
-            json.dump(history, fh, indent=2)
-    except Exception:
-        pass
+    _write_json(SEARCH_HISTORY_FILE, history)
 
 
 def parse_size_mib(size_str: str) -> float:

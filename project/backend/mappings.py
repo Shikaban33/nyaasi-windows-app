@@ -1,7 +1,5 @@
 """Nyaa.si categories and subcategories."""
 
-from enum import Enum
-
 categories = {
     "ANIME": 1,
     "AUDIO": 2,

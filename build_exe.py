@@ -2,7 +2,6 @@
 
 import os
 import shutil
-import sys
 import urllib.request
 
 import PyInstaller.__main__
@@ -92,12 +91,6 @@ def ensure_icon():
 
 def build():
     """Build the executable."""
-    try:
-        import PyInstaller
-    except ImportError:
-        print("Installing PyInstaller...")
-        os.system("uv add pyinstaller")
-
     icon_path = ensure_icon()
 
     args = [

@@ -9,6 +9,20 @@ from typing import Any
 
 import libtorrent as lt
 
+EXTRA_TRACKERS = (
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+)
+
+DHT_BOOTSTRAP_NODES = ",".join(
+    (
+        "dht.libtorrent.org:25401",
+        "router.utorrent.com:6881",
+        "dht.transmissionbt.com:6881",
+        "router.bitcomet.com:6881",
+    )
+)
+
 
 class DownloadCancelledError(Exception):
     pass
@@ -27,8 +41,13 @@ class TorrentEntry:
     created_at: float
     cancelled: bool = False
     completed: bool = False
-    removed: bool = False
     name: str = "Unknown"
+    total_size: int = 0
+
+
+def _active_limits(active_downloads: int) -> dict[str, int]:
+    count = max(1, active_downloads)
+    return {"active_downloads": count, "active_limit": max(20, count + 2)}
 
 
 def _create_session(active_downloads: int = 3) -> lt.session:
@@ -38,8 +57,6 @@ def _create_session(active_downloads: int = 3) -> lt.session:
         "max_pex_peers": 50,
         "num_want": 100,
         "unchoke_slots_limit": 20,
-        "cache_size": 1024,
-        "cache_expiry": 60,
         "request_timeout": 20,
         "peer_timeout": 20,
         "stop_tracker_timeout": 1,
@@ -47,24 +64,13 @@ def _create_session(active_downloads: int = 3) -> lt.session:
         "auto_scrape_min_interval": 300,
         "download_rate_limit": 0,
         "upload_rate_limit": 0,
-        "active_downloads": max(1, active_downloads),
         "active_seeds": 1,
-        "active_limit": max(20, active_downloads + 2),
         "dont_count_slow_torrents": True,
+        "enable_dht": True,
+        "dht_bootstrap_nodes": DHT_BOOTSTRAP_NODES,
+        **_active_limits(active_downloads),
     }
-    ses = lt.session(settings)
-    try:
-        ses.listen_on(0, 0)
-    except Exception:
-        pass
-    try:
-        ses.add_dht_router("router.utorrent.com", 6881)
-        ses.add_dht_router("dht.transmissionbt.com", 6881)
-        ses.add_dht_router("router.bitcomet.com", 6881)
-        ses.start_dht()
-    except Exception:
-        pass
-    return ses
+    return lt.session(settings)
 
 
 class TorrentService:
@@ -76,36 +82,24 @@ class TorrentService:
     def add_magnet(self, magnet: str, save_path: str) -> str:
         os.makedirs(save_path, exist_ok=True)
 
+        params = lt.parse_magnet_uri(magnet)
+        params.save_path = save_path
+        params.storage_mode = lt.storage_mode_t.storage_mode_sparse
+        params.trackers = list(params.trackers) + [
+            t for t in EXTRA_TRACKERS if t not in params.trackers
+        ]
+
         with self._lock:
             torrent_id = uuid.uuid4().hex
-            params = {
-                "save_path": save_path,
-                "storage_mode": lt.storage_mode_t.storage_mode_sparse,
-            }
-            handle = lt.add_magnet_uri(self._session, magnet, params)
-
-            try:
-                handle.set_sequential_download(False)
-            except Exception:
-                pass
-
-            for tracker in (
-                "udp://tracker.opentrackr.org:1337/announce",
-                "udp://open.stealth.si:80/announce",
-            ):
-                try:
-                    handle.add_tracker({"url": tracker})
-                except Exception:
-                    pass
-
-            entry = TorrentEntry(
+            handle = self._session.add_torrent(params)
+            self._entries[torrent_id] = TorrentEntry(
                 torrent_id=torrent_id,
                 magnet=magnet,
                 save_path=save_path,
                 handle=handle,
                 created_at=time.monotonic(),
+                name=params.name or "Unknown",
             )
-            self._entries[torrent_id] = entry
             return torrent_id
 
     def cancel(self, torrent_id: str) -> None:
@@ -117,33 +111,36 @@ class TorrentService:
             except Exception:
                 pass
 
-    def remove(self, torrent_id: str) -> None:
+    def remove(self, torrent_id: str, delete_files: bool = False) -> None:
+        """Remove a torrent from the session.
+
+        With delete_files=True libtorrent deletes only the files that belong to
+        this torrent, so unrelated files in the download folder are never touched.
+        """
         with self._lock:
-            entry = self._get_entry(torrent_id)
-            if entry.removed:
+            entry = self._entries.pop(torrent_id, None)
+            if entry is None:
                 return
             try:
-                entry.handle.pause()
+                if delete_files:
+                    self._session.remove_torrent(
+                        entry.handle, lt.options_t.delete_files
+                    )
+                else:
+                    self._session.remove_torrent(entry.handle)
             except Exception:
                 pass
-            try:
-                self._session.remove_torrent(entry.handle)
-            except Exception:
-                pass
-            entry.removed = True
-            self._entries.pop(torrent_id, None)
 
     def mark_complete(self, torrent_id: str) -> None:
         with self._lock:
-            entry = self._get_entry(torrent_id)
-            entry.completed = True
+            self._get_entry(torrent_id).completed = True
 
     def has_metadata(self, torrent_id: str) -> bool:
         with self._lock:
             entry = self._get_entry(torrent_id)
             self._raise_if_cancelled(entry)
             try:
-                return bool(entry.handle.has_metadata())
+                return bool(entry.handle.status().has_metadata)
             except Exception as exc:
                 self._map_handle_error(entry, exc)
 
@@ -154,9 +151,10 @@ class TorrentService:
             try:
                 info = entry.handle.torrent_file()
                 entry.name = info.name() or entry.name
+                entry.total_size = info.total_size()
                 return {
                     "name": entry.name,
-                    "total_size": info.total_size(),
+                    "total_size": entry.total_size,
                     "save_path": entry.save_path,
                 }
             except Exception as exc:
@@ -168,61 +166,42 @@ class TorrentService:
             self._raise_if_cancelled(entry)
             try:
                 st = entry.handle.status()
-                try:
-                    name = entry.handle.name() or entry.name
-                    entry.name = name
-                except Exception:
-                    name = entry.name
-
-                total_size = 0
-                try:
-                    if entry.handle.has_metadata():
-                        total_size = entry.handle.torrent_file().total_size()
-                except Exception:
-                    total_size = 0
-
-                return {
-                    "name": name,
-                    "progress": max(0.0, min(100.0, st.progress * 100.0)),
-                    "download_rate": st.download_rate,
-                    "total_done": st.total_done,
-                    "num_peers": st.num_peers,
-                    "state": st.state,
-                    "is_seeding": bool(getattr(st, "is_seeding", False)),
-                    "total_size": total_size,
-                    "save_path": entry.save_path,
-                }
             except Exception as exc:
                 self._map_handle_error(entry, exc)
+
+            if st.name:
+                entry.name = st.name
+            return {
+                "name": entry.name,
+                "progress": max(0.0, min(100.0, st.progress * 100.0)),
+                "download_rate": st.download_rate,
+                "total_done": st.total_done,
+                "num_peers": st.num_peers,
+                "state": st.state,
+                "is_finished": bool(st.is_finished),
+                # Cached from metadata(): torrent_file() copies the whole torrent
+                # info, which is too expensive to do on every status poll.
+                "total_size": entry.total_size,
+                "save_path": entry.save_path,
+            }
 
     def result_path(self, torrent_id: str) -> str:
         with self._lock:
             entry = self._get_entry(torrent_id)
-            name = entry.name or "Unknown"
-            return os.path.join(entry.save_path, name)
+            return os.path.join(entry.save_path, entry.name or "Unknown")
 
     def set_active_downloads(self, count: int) -> None:
         with self._lock:
             try:
-                count = max(1, count)
-                self._session.set_settings(
-                    {"active_downloads": count, "active_limit": max(20, count + 2)}
-                )
+                self._session.apply_settings(_active_limits(count))
             except Exception:
                 pass
 
     def shutdown(self) -> None:
         with self._lock:
-            for torrent_id in list(self._entries.keys()):
-                try:
-                    self.cancel(torrent_id)
-                except Exception:
-                    pass
-            for torrent_id in list(self._entries.keys()):
-                try:
-                    self.remove(torrent_id)
-                except Exception:
-                    pass
+            for torrent_id in list(self._entries):
+                self._entries[torrent_id].cancelled = True
+                self.remove(torrent_id)
             try:
                 self._session.pause()
             except Exception:
@@ -240,5 +219,5 @@ class TorrentService:
 
     def _map_handle_error(self, entry: TorrentEntry, exc: Exception):
         if entry.cancelled or "invalid torrent handle" in str(exc).lower():
-            raise DownloadCancelledError("Download cancelled by user")
+            raise DownloadCancelledError("Download cancelled by user") from exc
         raise exc

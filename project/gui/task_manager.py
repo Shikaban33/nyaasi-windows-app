@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import threading
 import time
 import traceback
 from collections import deque
@@ -96,37 +97,43 @@ class DownloadJob(BaseTask):
         torrent_service: TorrentService,
         magnet: str,
         save_path: str,
-        timeout: int = 600,
         metadata_timeout: int = 120,
     ) -> None:
         super().__init__("download", task_id)
         self.torrent_service = torrent_service
         self.magnet = magnet
         self.save_path = save_path
-        self.timeout = timeout
         self.metadata_timeout = metadata_timeout
+        self._cancel_requested = threading.Event()
+
+    def request_cancel(self) -> None:
+        """Ask the job to stop; safe to call from any thread at any time."""
+        self._cancel_requested.set()
+
+    def _check_cancelled(self) -> None:
+        if self._cancel_requested.is_set():
+            raise DownloadCancelledError("Download cancelled by user")
 
     def run(self) -> None:
         self.signals.started.emit(self.task_type, self.task_id)
         torrent_id = None
-        started = time.monotonic()
-        metadata_deadline = started + min(self.timeout, self.metadata_timeout)
+        metadata_deadline = time.monotonic() + self.metadata_timeout
 
         try:
+            self._check_cancelled()
             torrent_id = self.torrent_service.add_magnet(self.magnet, self.save_path)
             self.emit_progress({"status": "queued", "torrent_id": torrent_id})
 
-            while True:
+            while not self.torrent_service.has_metadata(torrent_id):
+                self._check_cancelled()
                 if time.monotonic() > metadata_deadline:
-                    raise TimeoutError("Metadata timeout")
-                if self.torrent_service.has_metadata(torrent_id):
-                    break
+                    raise TimeoutError("Metadata timeout (no peers found)")
                 status = self.torrent_service.status(torrent_id)
                 self.emit_progress(
                     {
                         "status": "fetching_metadata",
                         "torrent_id": torrent_id,
-                        "name": status.get("name", "Unknown"),
+                        "name": status["name"],
                     }
                 )
                 time.sleep(0.25)
@@ -136,18 +143,15 @@ class DownloadJob(BaseTask):
             name = meta["name"]
 
             while True:
-                if time.monotonic() - started > self.timeout:
-                    raise TimeoutError("Download timeout")
-
+                self._check_cancelled()
                 st = self.torrent_service.status(torrent_id)
-                if st["state"] == 5 or st["is_seeding"]:
+                if st["is_finished"]:
                     break
 
                 downloaded = st["total_done"]
                 rate = st["download_rate"]
                 if rate > 0 and total_size >= downloaded:
-                    eta_seconds = (total_size - downloaded) / rate
-                    eta = f"{int(eta_seconds // 60)}m {int(eta_seconds % 60)}s"
+                    eta = _format_eta((total_size - downloaded) / rate)
                 else:
                     eta = "∞"
 
@@ -160,7 +164,7 @@ class DownloadJob(BaseTask):
                         "speed": rate / 1024 / 1024,
                         "peers": st["num_peers"],
                         "downloaded": downloaded / 1024 / 1024,
-                        "total": total_size / 1024 / 1024 if total_size else 0.0,
+                        "total": total_size / 1024 / 1024,
                         "eta": eta,
                     }
                 )
@@ -168,46 +172,36 @@ class DownloadJob(BaseTask):
 
             self.torrent_service.mark_complete(torrent_id)
             result_path = self.torrent_service.result_path(torrent_id)
+            # Stop the torrent once it is done so libtorrent releases its file
+            # handles; otherwise Windows refuses to move or delete the files.
+            self.torrent_service.remove(torrent_id)
 
-            self.emit_progress(
-                {
-                    "status": "complete",
-                    "torrent_id": torrent_id,
-                    "name": name,
-                    "path": result_path,
-                }
-            )
-            self.emit_result(
-                {
-                    "torrent_id": torrent_id,
-                    "name": name,
-                    "path": result_path,
-                }
-            )
+            payload = {"torrent_id": torrent_id, "name": name, "path": result_path}
+            self.emit_progress({"status": "complete", **payload})
+            self.emit_result(payload)
 
         except DownloadCancelledError as exc:
             self.emit_error(str(exc))
             if torrent_id:
-                try:
-                    path = self.torrent_service.result_path(torrent_id)
-                    self.torrent_service.remove(torrent_id)
-                    if os.path.isdir(path):
-                        shutil.rmtree(path)
-                    elif os.path.isfile(path):
-                        os.remove(path)
-                except Exception:
-                    pass
+                # libtorrent deletes only this torrent's own (partial) files.
+                self.torrent_service.remove(torrent_id, delete_files=True)
         except Exception as exc:
             self.emit_error(
                 "".join(traceback.format_exception_only(type(exc), exc)).strip()
             )
             if torrent_id:
-                try:
-                    self.torrent_service.cancel(torrent_id)
-                except Exception:
-                    pass
+                self.torrent_service.remove(torrent_id)
         finally:
             self.signals.finished.emit(self.task_type, self.task_id)
+
+
+def _format_eta(seconds: float) -> str:
+    seconds = int(seconds)
+    hours, rem = divmod(seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h {minutes}m"
+    return f"{minutes}m {secs}s"
 
 
 class TaskManager(QObject):
@@ -231,10 +225,9 @@ class TaskManager(QObject):
         self.delete_pool.setMaxThreadCount(2)
 
         self._active: dict[object, dict[str, Any]] = {}
-        self._download_task_to_torrent: dict[object, str] = {}
 
         self._download_running: dict[object, DownloadJob] = {}
-        self._download_pending: deque[tuple[object, str, str, int]] = deque()
+        self._download_pending: deque[tuple[object, str, str]] = deque()
         self._download_max_concurrent = 2
 
     def submit_search(
@@ -247,54 +240,42 @@ class TaskManager(QObject):
         job = DeleteJob(task_id, target)
         self._start_job(self.delete_pool, job)
 
-    def submit_download(
-        self, task_id: object, magnet: str, save_path: str, timeout: int = 600
-    ) -> None:
-        self._download_pending.append((task_id, magnet, save_path, timeout))
+    def submit_download(self, task_id: object, magnet: str, save_path: str) -> None:
+        self._download_pending.append((task_id, magnet, save_path))
         self._dispatch_downloads()
 
     def set_max_concurrent_downloads(self, value: int) -> None:
         self._download_max_concurrent = max(1, int(value))
+        self.torrent_service.set_active_downloads(self._download_max_concurrent)
         self._dispatch_downloads()
 
     def cancel_download(self, task_id: object) -> None:
-        pending = deque()
-        removed_pending = False
-
-        while self._download_pending:
-            item = self._download_pending.popleft()
+        for item in self._download_pending:
             if item[0] == task_id:
-                removed_pending = True
+                self._download_pending.remove(item)
                 self.task_error.emit("download", task_id, "Cancelled")
                 self.task_finished.emit("download", task_id)
-                continue
-            pending.append(item)
+                return
 
-        self._download_pending = pending
+        job = self._download_running.get(task_id)
+        if job:
+            job.request_cancel()
 
-        if removed_pending:
-            return
-
-        torrent_id = self._download_task_to_torrent.get(task_id)
-        if torrent_id:
-            self.torrent_service.cancel(torrent_id)
-
-    def shutdown(self) -> None:
+    def shutdown(self, timeout_ms: int = 3000) -> None:
+        self._download_pending.clear()
+        for job in self._download_running.values():
+            job.request_cancel()
         self.torrent_service.shutdown()
+        for pool in (self.download_pool, self.search_pool, self.delete_pool):
+            pool.waitForDone(timeout_ms)
 
     def _dispatch_downloads(self) -> None:
         while (
             len(self._download_running) < self._download_max_concurrent
             and self._download_pending
         ):
-            task_id, magnet, save_path, timeout = self._download_pending.popleft()
-            job = DownloadJob(
-                task_id,
-                self.torrent_service,
-                magnet,
-                save_path,
-                timeout=timeout,
-            )
+            task_id, magnet, save_path = self._download_pending.popleft()
+            job = DownloadJob(task_id, self.torrent_service, magnet, save_path)
             self._download_running[task_id] = job
             self._start_job(self.download_pool, job)
 
@@ -302,7 +283,7 @@ class TaskManager(QObject):
         self._active[job.task_id] = {"type": job.task_type, "job": job}
 
         job.signals.started.connect(self.task_started)
-        job.signals.progress.connect(self._on_progress)
+        job.signals.progress.connect(self.task_progress)
         job.signals.result.connect(self.task_result)
         job.signals.error.connect(self.task_error)
         job.signals.finished.connect(self._on_finished)
@@ -310,17 +291,9 @@ class TaskManager(QObject):
 
         pool.start(job)
 
-    def _on_progress(self, task_type: str, task_id: object, payload: dict) -> None:
-        if task_type == "download":
-            torrent_id = payload.get("torrent_id")
-            if torrent_id:
-                self._download_task_to_torrent[task_id] = torrent_id
-        self.task_progress.emit(task_type, task_id, payload)
-
     def _on_finished(self, task_type: str, task_id: object) -> None:
         self._active.pop(task_id, None)
 
         if task_type == "download":
-            self._download_task_to_torrent.pop(task_id, None)
             self._download_running.pop(task_id, None)
             QTimer.singleShot(0, self._dispatch_downloads)

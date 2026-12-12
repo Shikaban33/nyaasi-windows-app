@@ -59,7 +59,6 @@ def get_stylesheet(dark: bool) -> str:
     muted = COLORS["muted_dark"] if dark else COLORS["muted_light"]
     card = COLORS["card_dark"] if dark else COLORS["card_light"]
     border = COLORS["border_dark"] if dark else COLORS["border_light"]
-    sidebar = COLORS["sidebar_dark"] if dark else COLORS["sidebar_light"]
     hover = COLORS["hover_dark"] if dark else COLORS["hover_light"]
     primary = COLORS["primary"]
     p_hover = COLORS["p_hover"]
