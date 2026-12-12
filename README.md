@@ -36,42 +36,35 @@ A lightweight, cross-platform desktop client for browsing and downloading torren
 
 ## Requirements
 
-- Python 3.12+
-- [uv](https://docs.astral.sh/uv/) (recommended) or pip
+- [uv](https://docs.astral.sh/uv/): installs Python 3.12+ and all dependencies for you. To install it, run this in PowerShell, then restart your terminal:
+  ```powershell
+  powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+  ```
+- `make` (optional). Windows doesn't include it; install it with `winget install ezwinports.make` or `choco install make`. Each `make` command below also shows the plain `uv` command, so you can skip `make`.
 
 ## Installation
-
-Clone the repository and install dependencies:
 
 ```bash
 git clone https://github.com/yourusername/nyaasi-windows-app.git
 cd nyaasi-windows-app
-uv sync
+make setup        # or: uv sync
 ```
 
-Or with pip:
-
-```bash
-pip install -r requirements.txt
-```
+You don't need to install Python yourself: if you don't have a suitable version, `uv` downloads one automatically.
 
 ## Running the App
 
 ```bash
-make run_ui
-```
-
-Or directly with uv:
-
-```bash
-uv run python -m project.gui.gui
+make run          # or: uv run python -m project.gui.gui
 ```
 
 ## Development Commands
 
 | Command | Description |
 |---------|-------------|
-| `make run_ui` | Launch the GUI |
+| `make setup` | First-time setup (installs Python if needed + all dependencies) |
+| `make run` | Launch the GUI |
+| `make sync` | Update dependencies after pulling new changes |
 | `make build` | Build the standalone executable with PyInstaller |
 | `make fix` | Format and lint all code with ruff |
 | `make clean` | Remove build artifacts |
