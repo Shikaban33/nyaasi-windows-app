@@ -1,11 +1,13 @@
 """Build script to create Windows executable using PyInstaller."""
-import PyInstaller.__main__
+
 import os
 import shutil
 import sys
 import urllib.request
 
-VERSION = 'V1.1.2'
+import PyInstaller.__main__
+
+VERSION = "V1.1.2"
 
 
 def ensure_icon():
@@ -14,14 +16,19 @@ def ensure_icon():
     if os.path.exists(icon_path):
         return icon_path
 
-    image_extensions = ['.png', '.jpg', '.jpeg', '.webp', '.bmp']
-    custom_images = [f for f in os.listdir('.') if any(f.lower().endswith(ext) for ext in image_extensions)]
+    image_extensions = [".png", ".jpg", ".jpeg", ".webp", ".bmp"]
+    custom_images = [
+        f
+        for f in os.listdir(".")
+        if any(f.lower().endswith(ext) for ext in image_extensions)
+    ]
 
     if custom_images:
         img_file = custom_images[0]
         print(f"Found custom image: {img_file}")
         try:
             from PIL import Image
+
             img = Image.open(img_file)
             if img.width != img.height:
                 size = min(img.width, img.height)
@@ -29,16 +36,20 @@ def ensure_icon():
                 top = (img.height - size) // 2
                 img = img.crop((left, top, left + size, top + size))
             img = img.resize((256, 256), Image.Resampling.LANCZOS)
-            img.save(icon_path, format='ICO', sizes=[
-                (256, 256),
-                (128, 128),
-                (96, 96),
-                (64, 64),
-                (48, 48),
-                (32, 32),
-                (24, 24),
-                (16, 16)
-            ])
+            img.save(
+                icon_path,
+                format="ICO",
+                sizes=[
+                    (256, 256),
+                    (128, 128),
+                    (96, 96),
+                    (64, 64),
+                    (48, 48),
+                    (32, 32),
+                    (24, 24),
+                    (16, 16),
+                ],
+            )
             print(f"✓ Created {icon_path} from {img_file}")
             return icon_path
         except ImportError:
@@ -49,15 +60,28 @@ def ensure_icon():
 
     print("No custom image found. Downloading default anime icon...")
     try:
-        icon_url = "https://icons.iconarchive.com/icons/icons8/windows-8/256/Anime-icon.png"
+        icon_url = (
+            "https://icons.iconarchive.com/icons/icons8/windows-8/256/Anime-icon.png"
+        )
         temp_png = "temp_icon.png"
         urllib.request.urlretrieve(icon_url, temp_png)
         from PIL import Image
+
         img = Image.open(temp_png)
-        img.save(icon_path, format='ICO', sizes=[
-            (256, 256), (128, 128), (96, 96), (64, 64),
-            (48, 48), (32, 32), (24, 24), (16, 16)
-        ])
+        img.save(
+            icon_path,
+            format="ICO",
+            sizes=[
+                (256, 256),
+                (128, 128),
+                (96, 96),
+                (64, 64),
+                (48, 48),
+                (32, 32),
+                (24, 24),
+                (16, 16),
+            ],
+        )
         os.remove(temp_png)
         print(f"✓ Created {icon_path}")
         return icon_path
@@ -83,7 +107,6 @@ def build():
         "--windowed",
         "--noconfirm",
         "--clean",
-
         "--add-data=project/__init__.py;project",
         "--add-data=project/backend/__init__.py;project/backend",
         "--add-data=project/backend/mappings.py;project/backend",
@@ -94,7 +117,6 @@ def build():
         "--add-data=project/gui/__init__.py;project/gui",
         "--add-data=project/gui/gui.py;project/gui",
         "--add-data=project/gui/task_manager.py;project/gui",
-
         "--hidden-import=project.gui.styles",
         "--hidden-import=project.gui.utils",
         "--hidden-import=project.gui.types",
@@ -112,7 +134,6 @@ def build():
         "--hidden-import=requests",
         "--hidden-import=lxml",
         "--hidden-import=urllib3",
-
         "--exclude-module=PySide6.scripts.deploy_lib",
         "--exclude-module=PySide6.scripts",
         "--collect-binaries=PySide6",
