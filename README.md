@@ -4,35 +4,75 @@
 
 # NyaaTorrent
 
-A lightweight, cross-platform desktop client for browsing and downloading torrents from Nyaa.si. Built with **PySide6** and **libtorrent**.
+A lightweight desktop client for finding, streaming and downloading anime torrents from Nyaa.si. Built with **PySide6** and **libtorrent**.
 
 <p align="center">
-  <img src="docs/images/main_page.png" alt="Main Page" width="800">
+  <img src="docs/images/main_page.png" alt="NyaaTorrent home page" width="800">
 </p>
 
 ## Features
 
-- **Search Nyaa.si** — Browse torrents by category and subcategory with real-time search.
-- **Watch While Downloading** — Press ▶ Watch on a result to stream it in the built-in player (fullscreen with F or a double-click). For batch torrents the first episode starts right away and an episode dropdown lets you switch. If [VLC](https://www.videolan.org/) or [mpv](https://mpv.io/) is installed, an "Open in VLC/mpv" button gives full styled-subtitle support.
-- **Download Management** — Active downloads with progress bars and cancel support.
+### Discover
+- **Home Page** — Side-scrolling rows of what's trending, airing this season and ongoing, with posters, next-episode countdowns and scores from [AniList](https://anilist.co). Click a show to search Nyaa for it.
+- **Search Nyaa.si** — Filter by category and subcategory, choose how many results to show and how to sort them (seeders, size...).
+- **Anime Details** — Expand a result to see the show's cover, score, genres and synopsis.
+- **Search History** — Recent searches are saved locally and accessible via a dropdown.
+
+### Watch
+- **Watch While Downloading** — Press ▶ Watch on any result to stream it in the built-in player. The video downloads in playback order, so it starts after only a few MB.
+- **Batch Torrents** — The first episode starts right away; an episode dropdown lets you switch.
+- **Resume Where You Left Off** — The app remembers the last episode and position you watched for each torrent.
+- **Audio & Subtitle Defaults** — Pick your preferred audio and subtitle language once (e.g. Japanese audio, English subtitles); full subtitles are preferred over "Signs & Songs" tracks.
+- **External Players** — If [VLC](https://www.videolan.org/) or [mpv](https://mpv.io/) is installed, an "Open in VLC/mpv" button gives full styled-subtitle support.
+- **Watch Downloaded Files** — Completed downloads can be played in the same player.
+
+### Organize
+- **Favorites** — Heart a torrent to keep it in the Favorites page, along with the episode you last watched.
+- **Download Management** — Progress bars, cancel support and a limit on how many torrents download at once.
 - **Existing Downloads** — Auto-detects files already in your download folder.
 - **Multi-Select Actions** — Select multiple downloads with checkboxes to move or delete in bulk.
-- **Search History** — Recent searches are saved locally and accessible via a dropdown.
-- **Dark & Light Themes** — Toggle between dark and light mode at any time.
-- **Concurrent Downloads** — Control how many torrents download simultaneously.
+
+### Everything else
+- **Dark & Light Themes** — Switch between Night and Dawn from the sidebar.
 - **Single Executable** — Build a standalone `.exe` with `make build`.
 
 ## Screenshots
 
-### Main Page
+### Search
+Every result can be streamed (▶ Watch), downloaded or added to favorites.
 <p align="center">
-  <img src="docs/images/main_page.png" alt="Main Page" width="800">
+  <img src="docs/images/search_page.png" alt="Search page" width="800">
 </p>
 
-### Downloads Page
+### Favorites
+Favorites remember the episode and position you last watched.
 <p align="center">
-  <img src="docs/images/downloads_page.png" alt="Downloads Page" width="800">
+  <img src="docs/images/favorites_page.png" alt="Favorites page" width="800">
 </p>
+
+### Downloads
+<p align="center">
+  <img src="docs/images/downloads_page.png" alt="Downloads page" width="800">
+</p>
+
+### Settings
+Default audio and subtitle languages, plus streaming buffer and cache options.
+<p align="center">
+  <img src="docs/images/settings_page.png" alt="Settings page" width="800">
+</p>
+
+## Player Shortcuts
+
+| Key | Action |
+|-----|--------|
+| `Space` | Play / pause |
+| `F`, `F11` or double-click | Toggle fullscreen |
+| `Esc` | Exit fullscreen |
+| `←` / `→` | Seek 10 seconds |
+| `Shift` + `←` / `→` | Seek 3 seconds |
+| `Ctrl` + `←` / `→` | Seek 1 minute |
+| `↑` / `↓` | Volume up / down |
+| `M` | Mute |
 
 ## Requirements
 
@@ -45,7 +85,7 @@ A lightweight, cross-platform desktop client for browsing and downloading torren
 ## Installation
 
 ```bash
-git clone https://github.com/yourusername/nyaasi-windows-app.git
+git clone https://github.com/Shikaban33/nyaasi-windows-app.git
 cd nyaasi-windows-app
 make setup        # or: uv sync
 ```
@@ -93,17 +133,26 @@ nyaasi-windows-app/
 │   │   ├── engine.py            # Downloads the video in playback order
 │   │   ├── server.py            # Local HTTP server that feeds the player
 │   │   ├── player.py            # Built-in player page
+│   │   ├── overlay.py           # On-screen messages and fullscreen control bar
+│   │   ├── cache.py             # Keeps recently watched episodes on disk
+│   │   ├── local.py             # Plays already-downloaded files
 │   │   └── external.py          # Finds/launches VLC or mpv
 │   ├── backend/                 # Non-GUI logic
+│   │   ├── anime_info.py        # Show info and posters from AniList
 │   │   ├── categories.py        # Nyaa.si categories and subcategories
+│   │   ├── library.py           # Favorites and watch progress
 │   │   ├── models.py            # SearchResult data model
 │   │   ├── search.py            # Nyaa.si search
+│   │   ├── storage.py           # Reads/writes the JSON files
 │   │   └── torrent_service.py   # libtorrent session and downloads
 │   └── gui/                     # PySide6 user interface
-│       ├── main_window.py       # Main window: search and downloads pages
+│       ├── main_window.py       # Main window, sidebar and pages
+│       ├── home_page.py         # Trending / seasonal poster rows
+│       ├── anime_details.py     # Expandable show details in result cards
 │       ├── widgets.py           # Result cards and download rows
 │       ├── task_manager.py      # Background jobs on Qt thread pools
 │       ├── settings.py          # Settings/search history files and defaults
+│       ├── smooth_scroll.py     # Smooth mouse-wheel scrolling
 │       ├── styles.py            # Colors and stylesheet
 │       └── utils.py             # Formatting and parsing helpers
 ├── scripts/
@@ -116,12 +165,14 @@ nyaasi-windows-app/
 
 ## Configuration
 
-Settings and search history are stored as JSON files in your home directory:
+Your data is stored as JSON files in your home directory:
 
-- `~/.nyaatorrent_settings.json` — Theme, download path, categories, etc.
+- `~/.nyaatorrent_settings.json` — Theme, download path, categories, player and streaming options, etc.
 - `~/.nyaatorrent_search_history.json` — Last 20 search queries.
+- `~/.nyaatorrent_favorites.json` — Favorited torrents.
+- `~/.nyaatorrent_watch_history.json` — Last watched episode and position for each torrent.
 
-Streamed videos are stored temporarily in your system temp folder (`%TEMP%\NyaaTorrent\streams`) and deleted when you press Stop or close the app.
+Streamed videos are stored in your system temp folder (`%TEMP%\NyaaTorrent\streams`). By default they're deleted when you press Stop or close the app; turn on **Keep watched episodes** in Settings to keep recent ones so rewatching starts instantly. The **Clear cache** button empties the folder. AniList posters are cached in `%TEMP%\NyaaTorrent\covers`.
 
 ## License
 
