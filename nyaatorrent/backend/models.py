@@ -13,3 +13,5 @@ class SearchResult(BaseModel):
     magnet: str
     download_url: str
     url: str
+    trusted: bool = False  # uploaded by a trusted user (green on Nyaa)
+    remake: bool = False  # a re-upload of someone else's release (red on Nyaa)

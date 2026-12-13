@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
+from typing import Any
 
 import shiboken6
 from PySide6.QtCore import (
     QCoreApplication,
     QEasingCurve,
     QEvent,
+    QObject,
+    QRunnable,
     QSize,
     Qt,
+    QThreadPool,
     QTimer,
     QVariantAnimation,
     Signal,
@@ -38,9 +43,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from nyaatorrent.backend.anime_info import fetch_anime_info, fetch_image, guess_title
 from nyaatorrent.backend.models import SearchResult
-from nyaatorrent.gui.anime_details import AnimeDetailsPanel
+from nyaatorrent.gui.anime_details import AnimeDetailsPanel, rounded_cover
 from nyaatorrent.gui.styles import badge_style, palette, set_role
+from nyaatorrent.gui.utils import plain_tooltip, short_date
 
 
 class ElidingLabel(QLabel):
@@ -49,6 +56,8 @@ class ElidingLabel(QLabel):
     def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._full_text = text
+        # Shows torrent and file names: never interpret them as HTML
+        self.setTextFormat(Qt.TextFormat.PlainText)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.setMinimumWidth(0)
 
@@ -76,6 +85,7 @@ class ElidingLabel(QLabel):
 def badge(text: str) -> QLabel:
     """A small tinted pill, used for size/seeders/leechers (see badge_style)."""
     label = QLabel(text)
+    label.setTextFormat(Qt.TextFormat.PlainText)
     label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
     return label
 
@@ -83,7 +93,7 @@ def badge(text: str) -> QLabel:
 def _title_label(text: str, selectable: bool = True) -> ElidingLabel:
     label = ElidingLabel(text)
     label.setObjectName("cardTitle")
-    label.setToolTip(text)
+    label.setToolTip(plain_tooltip(text))
     if selectable:
         label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
     return label
@@ -135,6 +145,56 @@ EXPAND_MS = 400  # card growing/shrinking
 DETAILS_GAP = 10  # space between the card's top part and its details
 EDGE_MARGIN = 12  # keep an expanding card this far from the list's edges
 LOOKUP_GRACE_MS = 800  # open anyway (showing "Looking up...") after this
+THUMB_W, THUMB_H, THUMB_RADIUS = 48, 68, 8  # the card's cover thumbnail
+
+_cover_pool: QThreadPool | None = None
+
+
+def _covers() -> QThreadPool:
+    """One cover lookup at a time: a search shows many cards, often of the
+    same show (answered from the cache after the first), and AniList only
+    allows so many requests a minute."""
+    global _cover_pool
+    if _cover_pool is None:
+        _cover_pool = QThreadPool()
+        _cover_pool.setMaxThreadCount(1)
+    return _cover_pool
+
+
+class _CoverSignals(QObject):
+    done = Signal(int, bytes)  # request id, image bytes (empty: no cover)
+
+
+class _CoverJob(QRunnable):
+    """Find a show's cover (from its title, or straight from a cover URL)
+    and download a small version of it."""
+
+    def __init__(
+        self, request_id: int, title: str, url: str, signals: _CoverSignals
+    ) -> None:
+        super().__init__()
+        self._request_id = request_id
+        self._title = title
+        self._url = url
+        self._signals = signals
+
+    def run(self) -> None:
+        if not shiboken6.isValid(self._signals):
+            return  # the card is gone (a new search): don't ask AniList
+        data = b""
+        try:
+            url = self._url
+            if not url:
+                info = fetch_anime_info(self._title)
+                url = (info.thumb_url or info.cover_url) if info else ""
+            if url:
+                data = fetch_image(url)
+        except (OSError, ValueError, KeyError):
+            pass  # no cover: the card keeps its empty frame
+        try:
+            self._signals.done.emit(self._request_id, data)
+        except RuntimeError:
+            pass  # the card was deleted meanwhile
 
 
 class _Reveal(QWidget):
@@ -228,23 +288,32 @@ class ResultCard(QFrame):
 
     With details=True, clicking the card expands it in place to show the
     show's details from AniList; clicking its top row again folds it back.
+    With a cache_dir, its Episodes button lists the torrent's episodes (see
+    EpisodeList); picking one calls on_watch(result, episode_path).
     """
 
     expanded = Signal(object)  # this card, after it started expanding
+    interested = Signal(object)  # the result, when its details or episodes open
 
     def __init__(
         self,
         result: SearchResult,
         dark: bool,
         on_download: Callable[[str, str], None],
-        on_watch: Callable[[SearchResult], None],
+        on_watch: Callable[..., None],
         on_toggle_favorite: Callable[[ResultCard], None],
         is_favorite: bool = False,
         info: str = "",
         details: bool = False,
+        progress: dict[str, Any] | None = None,
+        cache_dir: Path | None = None,
     ) -> None:
         super().__init__()
         self.result = result
+        self._on_watch = on_watch
+        self._progress = progress
+        self._cache_dir = cache_dir
+        self._episodes = None  # EpisodeList, made the first time it opens
         self._details_enabled = details
         self._panel: AnimeDetailsPanel | None = None
         self._reveal: _Reveal | None = None
@@ -269,9 +338,23 @@ class ResultCard(QFrame):
         outer.setContentsMargins(18, 14, 18, 14)
         outer.setSpacing(0)  # the details bring their own gap (see _Reveal)
         self._layout = outer
+        head = QHBoxLayout()
+        head.setSpacing(14)
+        self.thumb: QLabel | None = None
+        self._cover_request = 0
+        if details:
+            # The show's cover from AniList, guessed from the release name
+            self.thumb = QLabel()
+            self.thumb.setObjectName("thumb")
+            self.thumb.setFixedSize(THUMB_W, THUMB_H)
+            head.addWidget(self.thumb, alignment=Qt.AlignmentFlag.AlignTop)
+            self._cover_signals = _CoverSignals(self)
+            self._cover_signals.done.connect(self._show_cover)
+            self._load_cover(title=guess_title(result.name))
         layout = QVBoxLayout()
         layout.setSpacing(10)
-        outer.addLayout(layout)
+        head.addLayout(layout, stretch=1)
+        outer.addLayout(head)
 
         top = QHBoxLayout()
         top.setSpacing(8)
@@ -293,6 +376,11 @@ class ResultCard(QFrame):
         download_btn = _pill_button("Download")
         download_btn.clicked.connect(lambda: on_download(result.magnet, result.name))
         top.addWidget(download_btn)
+        if cache_dir is not None:
+            self.episodes_btn = _pill_button("Episodes")
+            self.episodes_btn.setToolTip("List the episodes and pick one to watch")
+            self.episodes_btn.clicked.connect(self.toggle_episodes)
+            top.addWidget(self.episodes_btn)
         layout.addLayout(top)
 
         stats = QHBoxLayout()
@@ -303,10 +391,15 @@ class ResultCard(QFrame):
             (badge(f"{result.seeders} seeders"), "ok"),
             (badge(f"{result.leechers} leechers"), "warn"),
         ]
+        if result.trusted:
+            self._badges.append((badge("Trusted"), "ok"))
+        if date := short_date(result.date):
+            self._badges.append((badge(date), "muted"))
         for label, _color in self._badges:
             stats.addWidget(label)
         if info:  # e.g. "Last watched: Episode 05 at 12:34"
             info_label = QLabel(info)
+            info_label.setTextFormat(Qt.TextFormat.PlainText)  # has episode names
             info_label.setObjectName("info")
             stats.addSpacing(10)
             stats.addWidget(info_label)
@@ -314,6 +407,45 @@ class ResultCard(QFrame):
         layout.addLayout(stats)
 
         self.apply_theme(dark)
+
+    def toggle_episodes(self) -> None:
+        """Show or hide the episode list (between the stats and the details)."""
+        if self._episodes is None:
+            # Imported here: episode_list uses this module's widgets
+            from nyaatorrent.gui.episode_list import EpisodeList
+
+            self._episodes = EpisodeList(
+                self.result,
+                self._cache_dir,
+                self._progress,
+                lambda path: self._on_watch(self.result, path),
+            )
+            # Under the card's top part, above the details (if open)
+            self._layout.insertWidget(1, self._episodes)
+            self.interested.emit(self.result)
+        else:
+            self._episodes.setVisible(self._episodes.isHidden())
+            if not self._episodes.isHidden():
+                self.interested.emit(self.result)
+
+    def _load_cover(self, title: str = "", url: str = "") -> None:
+        self._cover_request += 1
+        _covers().start(_CoverJob(self._cover_request, title, url, self._cover_signals))
+
+    def _show_cover(self, request_id: int, data: bytes) -> None:
+        if request_id != self._cover_request:
+            return  # an older lookup finishing late
+        pixmap = rounded_cover(data, THUMB_W, THUMB_H, THUMB_RADIUS)
+        if pixmap is not None:
+            self.thumb.setPixmap(pixmap)
+        else:
+            self.thumb.clear()
+
+    def _on_info_found(self, info: object) -> None:
+        """The details found a (maybe different) show: show its cover."""
+        url = info.thumb_url or info.cover_url
+        if url and self.thumb is not None:
+            self._load_cover(url=url)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         pos = event.position().toPoint()
@@ -348,11 +480,13 @@ class ResultCard(QFrame):
     def expand_details(self) -> None:
         if self._is_expanded or self._waiting_to_open:
             return
+        self.interested.emit(self.result)
         if self._panel is None:
             self._panel = AnimeDetailsPanel(self.result.name, self._dark)
             self._reveal = _Reveal(self._panel)
             self._layout.addWidget(self._reveal)
             self._panel.content_changed.connect(self._on_details_changed)
+            self._panel.info_found.connect(self._on_info_found)
         self._set_expanded_style(True)
         self.expanded.emit(self)
         if self._panel.is_ready:
@@ -518,7 +652,12 @@ class DownloadRow(QFrame):
         layout.addWidget(self.watch_button)
 
         self.cancel_button: QPushButton | None = None
+        self.pause_button: QPushButton | None = None
         if in_progress:
+            self.pause_button = _pill_button("Pause")
+            self.pause_button.setFixedWidth(84)
+            self.pause_button.setToolTip("Pause or resume this download")
+            layout.addWidget(self.pause_button)
             self.cancel_button = QPushButton("Cancel")
             self.cancel_button.setObjectName("danger")
             self.cancel_button.setFixedSize(84, 32)
@@ -552,3 +691,11 @@ class DownloadRow(QFrame):
         self.set_status("Complete", "ok")
         if self.cancel_button:
             self.cancel_button.hide()
+        if self.pause_button:
+            self.pause_button.hide()
+
+    def set_paused(self, paused: bool) -> None:
+        if self.pause_button:
+            self.pause_button.setText("Resume" if paused else "Pause")
+        if paused:
+            self.set_status("Paused", "muted")

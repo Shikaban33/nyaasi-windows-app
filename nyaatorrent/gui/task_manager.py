@@ -45,9 +45,16 @@ class BaseTask(QRunnable):
 
 class SearchJob(BaseTask):
     def __init__(
-        self, task_id: object, cat_id: int, sub_id: int, keyword: str, limit: int
+        self,
+        task_id: object,
+        cat_id: int,
+        sub_id: int,
+        keyword: str,
+        limit: int,
+        filters: int = 0,
     ) -> None:
         super().__init__("search", task_id)
+        self.filters = filters
         self.cat_id = cat_id
         self.sub_id = sub_id
         self.keyword = keyword
@@ -61,6 +68,7 @@ class SearchJob(BaseTask):
                 self.sub_id,
                 self.keyword,
                 limit=self.limit,
+                filters=self.filters,
             )
             self.emit_result(result)
         except Exception as exc:
@@ -105,14 +113,40 @@ class DownloadJob(BaseTask):
         self.save_path = save_path
         self.metadata_timeout = metadata_timeout
         self._cancel_requested = threading.Event()
+        self._stop_requested = threading.Event()  # app closing: keep the files
+        self._paused = threading.Event()
 
     def request_cancel(self) -> None:
-        """Ask the job to stop; safe to call from any thread at any time."""
+        """Ask the job to stop and delete the partial files; safe to call from
+        any thread at any time."""
         self._cancel_requested.set()
+
+    def request_stop(self) -> None:
+        """Stop without deleting anything (the app is closing)."""
+        self._stop_requested.set()
+
+    def set_paused(self, paused: bool) -> None:
+        if paused:
+            self._paused.set()
+        else:
+            self._paused.clear()
+
+    def _sync_pause(self, torrent_id: str, applied: bool) -> bool:
+        """Apply a pause/resume request to the torrent; returns the new state."""
+        wanted = self._paused.is_set()
+        if wanted != applied:
+            self.torrent_service.set_paused(torrent_id, wanted)
+        return wanted
 
     def _check_cancelled(self) -> None:
         if self._cancel_requested.is_set():
             raise DownloadCancelledError("Download cancelled by user")
+        if self._stop_requested.is_set():
+            # A torrent added after TorrentService.shutdown() (still in
+            # add_magnet then) sits in the paused session: without this the
+            # job would wait out its metadata timeout, or forever if paused,
+            # and the app couldn't exit (thread pools wait for their jobs).
+            raise DownloadCancelledError("App closing")
 
     def run(self) -> None:
         self.signals.started.emit(self.task_type, self.task_id)
@@ -123,9 +157,17 @@ class DownloadJob(BaseTask):
             self._check_cancelled()
             torrent_id = self.torrent_service.add_magnet(self.magnet, self.save_path)
             self.emit_progress({"status": "queued", "torrent_id": torrent_id})
+            paused = self._sync_pause(torrent_id, False)
 
             while not self.torrent_service.has_metadata(torrent_id):
                 self._check_cancelled()
+                paused = self._sync_pause(torrent_id, paused)
+                if paused:
+                    # No timeout while paused
+                    metadata_deadline = time.monotonic() + self.metadata_timeout
+                    self.emit_progress({"status": "paused", "torrent_id": torrent_id})
+                    time.sleep(0.25)
+                    continue
                 if time.monotonic() > metadata_deadline:
                     raise TimeoutError("Metadata timeout (no peers found)")
                 status = self.torrent_service.status(torrent_id)
@@ -144,9 +186,20 @@ class DownloadJob(BaseTask):
 
             while True:
                 self._check_cancelled()
+                paused = self._sync_pause(torrent_id, paused)
                 st = self.torrent_service.status(torrent_id)
                 if st["is_finished"]:
                     break
+                if paused:
+                    self.emit_progress(
+                        {
+                            "status": "paused",
+                            "torrent_id": torrent_id,
+                            "progress": st["progress"],
+                        }
+                    )
+                    time.sleep(0.25)
+                    continue
 
                 downloaded = st["total_done"]
                 rate = st["download_rate"]
@@ -172,25 +225,34 @@ class DownloadJob(BaseTask):
 
             self.torrent_service.mark_complete(torrent_id)
             result_path = self.torrent_service.result_path(torrent_id)
-            # Stop the torrent once it is done so libtorrent releases its file
-            # handles; otherwise Windows refuses to move or delete the files.
-            self.torrent_service.remove(torrent_id)
-
             payload = {"torrent_id": torrent_id, "name": name, "path": result_path}
             self.emit_progress({"status": "complete", **payload})
             self.emit_result(payload)
+            # Stop the torrent once it is done so libtorrent releases its file
+            # handles; otherwise Windows refuses to move or delete the files.
+            # Someone watching it: wait until they stop.
+            while self.torrent_service.is_watched(torrent_id):
+                if self._stop_requested.is_set() or self._cancel_requested.is_set():
+                    break
+                time.sleep(0.5)
+            self.torrent_service.remove(torrent_id)
 
-        except DownloadCancelledError as exc:
-            self.emit_error(str(exc))
-            if torrent_id:
-                # libtorrent deletes only this torrent's own (partial) files.
-                self.torrent_service.remove(torrent_id, delete_files=True)
         except Exception as exc:
-            self.emit_error(
-                "".join(traceback.format_exception_only(type(exc), exc)).strip()
-            )
-            if torrent_id:
-                self.torrent_service.remove(torrent_id)
+            if self._stop_requested.is_set():
+                # The app is closing: leave the files to continue next time
+                if torrent_id:
+                    self.torrent_service.remove(torrent_id)
+            elif isinstance(exc, DownloadCancelledError):
+                self.emit_error(str(exc))
+                if torrent_id:
+                    # libtorrent deletes only this torrent's own (partial) files.
+                    self.torrent_service.remove(torrent_id, delete_files=True)
+            else:
+                self.emit_error(
+                    "".join(traceback.format_exception_only(type(exc), exc)).strip()
+                )
+                if torrent_id:
+                    self.torrent_service.remove(torrent_id)
         finally:
             self.signals.finished.emit(self.task_type, self.task_id)
 
@@ -220,19 +282,42 @@ class TaskManager(QObject):
         self._download_running: dict[object, DownloadJob] = {}
         self._download_pending: deque[tuple[object, str, str]] = deque()
         self._download_max_concurrent = 2
+        # Paused downloads (running or still queued) don't take a slot
+        self._download_paused: set[object] = set()
 
     def submit_search(
-        self, task_id: object, cat_id: int, sub_id: int, keyword: str, limit: int
+        self,
+        task_id: object,
+        cat_id: int,
+        sub_id: int,
+        keyword: str,
+        limit: int,
+        filters: int = 0,
     ) -> None:
-        job = SearchJob(task_id, cat_id, sub_id, keyword, limit)
+        job = SearchJob(task_id, cat_id, sub_id, keyword, limit, filters)
         self._start_job(self.search_pool, job)
 
     def submit_delete(self, task_id: object, target: str) -> None:
         job = DeleteJob(task_id, target)
         self._start_job(self.delete_pool, job)
 
-    def submit_download(self, task_id: object, magnet: str, save_path: str) -> None:
+    def submit_download(
+        self, task_id: object, magnet: str, save_path: str, paused: bool = False
+    ) -> None:
+        if paused:
+            self._download_paused.add(task_id)
         self._download_pending.append((task_id, magnet, save_path))
+        self._dispatch_downloads()
+
+    def set_download_paused(self, task_id: object, paused: bool) -> None:
+        """Pause or resume a download (queued ones wait until resumed)."""
+        if paused:
+            self._download_paused.add(task_id)
+        else:
+            self._download_paused.discard(task_id)
+        job = self._download_running.get(task_id)
+        if job:
+            job.set_paused(paused)
         self._dispatch_downloads()
 
     def set_max_concurrent_downloads(self, value: int) -> None:
@@ -255,18 +340,31 @@ class TaskManager(QObject):
     def shutdown(self, timeout_ms: int = 3000) -> None:
         self._download_pending.clear()
         for job in self._download_running.values():
-            job.request_cancel()
+            job.request_stop()  # unfinished downloads continue next time
         self.torrent_service.shutdown()
         for pool in (self.download_pool, self.search_pool, self.delete_pool):
             pool.waitForDone(timeout_ms)
 
     def _dispatch_downloads(self) -> None:
-        while (
-            len(self._download_running) < self._download_max_concurrent
-            and self._download_pending
-        ):
-            task_id, magnet, save_path = self._download_pending.popleft()
+        while True:
+            busy = sum(
+                task_id not in self._download_paused
+                for task_id in self._download_running
+            )
+            # Paused ones start at once (added, but paused: they take no slot),
+            # so cancelling one still cleans up its partial files
+            waiting = next(
+                (i for i in self._download_pending if i[0] in self._download_paused),
+                None,
+            )
+            if waiting is None and busy < self._download_max_concurrent:
+                waiting = next(iter(self._download_pending), None)
+            if waiting is None:
+                return
+            self._download_pending.remove(waiting)
+            task_id, magnet, save_path = waiting
             job = DownloadJob(task_id, self.torrent_service, magnet, save_path)
+            job.set_paused(task_id in self._download_paused)
             self._download_running[task_id] = job
             self._start_job(self.download_pool, job)
 
@@ -287,4 +385,5 @@ class TaskManager(QObject):
 
         if task_type == "download":
             self._download_running.pop(task_id, None)
+            self._download_paused.discard(task_id)
             QTimer.singleShot(0, self._dispatch_downloads)

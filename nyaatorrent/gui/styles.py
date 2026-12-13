@@ -269,6 +269,30 @@ def get_stylesheet(dark: bool) -> str:
             border: 1px solid {tint(p["error"], 0.35)};
         }}
         QPushButton#danger:hover {{ background-color: {tint(p["error"], 0.26)}; }}
+        /* Rows of a card's episode list */
+        QPushButton#episode {{
+            background-color: transparent;
+            border: 1px solid transparent;
+            border-radius: 10px;
+            padding: 0 10px;
+        }}
+        QPushButton#episode:hover {{
+            background-color: {p["glass_hover"]};
+            border: 1px solid {tint(p["primary"], 0.45)};
+        }}
+        QPushButton#episode[current="true"] {{
+            background-color: {p["glass_strong"]};
+        }}
+        QLabel#thumb {{
+            background-color: {p["glass_strong"]};
+            border: 1px solid {p["edge"]};
+            border-radius: 8px;
+        }}
+        QLabel#episodeName {{ font-size: 13px; }}
+        QLabel#episodeName[watched="true"] {{ color: {p["muted"]}; }}
+        QLabel#episodeMeta {{ color: {p["muted"]}; font-size: 12px; }}
+        QLabel#episodeStatus {{ color: {p["primary"]}; font-size: 12px; }}
+        QLabel#episodeStatus[watched="true"] {{ color: {p["ok"]}; }}
 
         /* Inputs */
         QLineEdit {{

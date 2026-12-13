@@ -10,6 +10,7 @@ from __future__ import annotations
 import mimetypes
 import re
 import secrets
+import sys
 import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,10 +24,19 @@ _RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
 mimetypes.add_type("video/x-matroska", ".mkv")
 
 
+class _QuietHTTPServer(ThreadingHTTPServer):
+    def handle_error(self, request: object, client_address: object) -> None:
+        # A player closing its connection (VLC does on every stop or seek) is
+        # normal: don't print it as a traceback. Anything else still is.
+        if isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)
+
+
 class StreamServer:
     def __init__(self) -> None:
         self._streams: dict[str, StreamSession] = {}
-        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self._httpd = _QuietHTTPServer(("127.0.0.1", 0), _Handler)
         self._httpd.daemon_threads = True  # don't wait for players on exit
         self._httpd.streams = self._streams
         self._thread = threading.Thread(

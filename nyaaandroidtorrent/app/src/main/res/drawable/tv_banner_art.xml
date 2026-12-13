@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp" android:height="180dp"
+    android:viewportWidth="320" android:viewportHeight="180">
+    <path android:fillColor="#F4DDB0"
+        android:pathData="M74,60 A30,30 0 1,0 96,106 A24,24 0 1,1 74,60 Z" />
+    <path android:fillColor="#B9C2FF"
+        android:pathData="M92,62 l1.6,4 4,1.6 -4,1.6 -1.6,4 -1.6,-4 -4,-1.6 4,-1.6 Z" />
+    <!-- "NyaaTorrent" is drawn as text by the launcher label; keep the art simple -->
+    <path android:fillColor="#33FFFFFF" android:pathData="M120,86 h150 v2 h-150 Z" />
+</vector>

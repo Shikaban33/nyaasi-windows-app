@@ -43,7 +43,7 @@ query ($search: String) {
     siteUrl
     idMal
     title { romaji english native }
-    coverImage { extraLarge color }
+    coverImage { extraLarge large color }
     description(asHtml: false)
     format
     episodes
@@ -67,6 +67,7 @@ class AnimeInfo:
     native: str = ""
     url: str = ""
     cover_url: str = ""
+    thumb_url: str = ""  # a small version of the cover, for thumbnails
     color: str = ""  # cover's dominant color, e.g. "#e4a15d"
     synopsis: str = ""
     format: str = ""  # TV, MOVIE, OVA...
@@ -199,6 +200,7 @@ def fetch_anime_info(title: str) -> AnimeInfo | None:
         native=titles.get("native") or "",
         url=media.get("siteUrl") or "",
         cover_url=cover.get("extraLarge") or "",
+        thumb_url=cover.get("large") or "",
         color=cover.get("color") or "",
         synopsis=_clean_synopsis(media.get("description")),
         format=(media.get("format") or "").replace("_", " "),
@@ -215,6 +217,9 @@ def fetch_anime_info(title: str) -> AnimeInfo | None:
     )
 
 
+MAX_IMAGE_BYTES = 10 * 1024 * 1024  # covers are a few hundred KB
+
+
 @lru_cache(maxsize=256)
 def fetch_image(url: str) -> bytes:
     """Image bytes, from the disk cache when possible."""
@@ -224,9 +229,13 @@ def fetch_image(url: str) -> bytes:
         return cached.read_bytes()
     except OSError:
         pass
+    if not url.startswith("https://"):
+        raise ValueError(f"Not an https image URL: {url}")  # no file:// etc.
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
-        data = response.read()
+        data = response.read(MAX_IMAGE_BYTES + 1)
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ValueError(f"Image too big: {url}")
     try:
         IMAGE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
         cached.write_bytes(data)

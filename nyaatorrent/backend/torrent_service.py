@@ -50,6 +50,11 @@ class TorrentEntry:
     completed: bool = False
     name: str = "Unknown"
     total_size: int = 0
+    watchers: int = 0  # streams playing it while it downloads (see borrow)
+
+
+ADD_RETRIES = 15  # x ADD_RETRY_DELAY: how long to wait for a warm torrent to go
+ADD_RETRY_DELAY = 0.2
 
 
 def _active_limits(active_downloads: int) -> dict[str, int]:
@@ -74,7 +79,16 @@ def _create_session(active_downloads: int = 3) -> lt.session:
         "upload_rate_limit": 0,
         "active_seeds": 1,
         "dont_count_slow_torrents": True,
+        # Streams want only a few pieces at a time, so they are often briefly
+        # "finished". By default libtorrent then drops every seed and tells the
+        # rest it's upload-only, so picking the next episode found no peers.
+        "close_redundant_connections": False,
         "enable_dht": True,
+        # Privacy: don't announce what you download/watch to everyone on the
+        # local network (LSD), and don't open ports on the router by itself
+        "enable_lsd": False,
+        "enable_upnp": False,
+        "enable_natpmp": False,
         "dht_bootstrap_nodes": DHT_BOOTSTRAP_NODES,
         **_active_limits(active_downloads),
     }
@@ -101,10 +115,15 @@ class TorrentService:
         params.trackers = list(params.trackers) + [
             t for t in EXTRA_TRACKERS if t not in params.trackers
         ]
+        # libtorrent 2.0 otherwise hands back the handle of a torrent already
+        # in the session (one being streamed, or downloaded twice): the
+        # download would then use its folder, and removing or cancelling it
+        # (deleting files) would pull it from under the other one
+        params.flags |= lt.torrent_flags.duplicate_is_error
 
+        handle = self._add_when_free(params)
         with self._lock:
             torrent_id = uuid.uuid4().hex
-            handle = self._session.add_torrent(params)
             self._entries[torrent_id] = TorrentEntry(
                 torrent_id=torrent_id,
                 magnet=magnet,
@@ -115,6 +134,21 @@ class TorrentService:
             )
             return torrent_id
 
+    def _add_when_free(self, params: lt.add_torrent_params) -> lt.torrent_handle:
+        """Add the torrent. A warm one (see streaming.warmup) is removed just
+        before a download starts, and libtorrent removes it in the background:
+        wait a moment for that. Raises RuntimeError if it stays (e.g. it is
+        being streamed)."""
+        for _ in range(ADD_RETRIES):
+            try:
+                return self._session.add_torrent(params)
+            except RuntimeError:
+                time.sleep(ADD_RETRY_DELAY)
+        try:
+            return self._session.add_torrent(params)
+        except RuntimeError as exc:
+            raise RuntimeError("Torrent already in use (stop watching it)") from exc
+
     def cancel(self, torrent_id: str) -> None:
         with self._lock:
             entry = self._get_entry(torrent_id)
@@ -123,6 +157,58 @@ class TorrentService:
                 entry.handle.pause()
             except Exception:
                 pass
+
+    def borrow(self, magnet: str) -> tuple[str, lt.torrent_handle, str] | None:
+        """The running download of `magnet`, to watch it while it downloads:
+        (torrent id, handle, save folder), or None. Call give_back(torrent id)
+        when done; until then a finished download stays in the session."""
+        try:
+            wanted = str(lt.parse_magnet_uri(magnet).info_hashes.v1)
+        except RuntimeError:
+            return None
+        with self._lock:
+            for entry in self._entries.values():
+                if entry.cancelled or entry.completed:
+                    continue
+                try:
+                    if (
+                        entry.handle.is_valid()
+                        and str(entry.handle.info_hashes().v1) == wanted
+                    ):
+                        entry.watchers += 1
+                        return entry.torrent_id, entry.handle, entry.save_path
+                except RuntimeError:
+                    continue
+        return None
+
+    def give_back(self, torrent_id: str) -> None:
+        with self._lock:
+            entry = self._entries.get(torrent_id)
+            if entry is not None:
+                entry.watchers = max(0, entry.watchers - 1)
+
+    def is_watched(self, torrent_id: str) -> bool:
+        with self._lock:
+            entry = self._entries.get(torrent_id)
+            return entry is not None and entry.watchers > 0
+
+    def set_paused(self, torrent_id: str, paused: bool) -> None:
+        """Pause or resume a download. Paused, it leaves libtorrent's queue
+        (which would otherwise start it again); resumed, it rejoins it."""
+        with self._lock:
+            entry = self._get_entry(torrent_id)
+            try:
+                if paused:
+                    entry.handle.unset_flags(lt.torrent_flags.auto_managed)
+                    entry.handle.pause()
+                else:
+                    entry.handle.set_flags(lt.torrent_flags.auto_managed)
+                    entry.handle.resume()
+                    # Ask trackers and the DHT for peers again right away
+                    entry.handle.force_reannounce()
+                    entry.handle.force_dht_announce()
+            except RuntimeError as exc:
+                self._map_handle_error(entry, exc)
 
     def remove(self, torrent_id: str, delete_files: bool = False) -> None:
         """Remove a torrent from the session.
@@ -211,9 +297,10 @@ class TorrentService:
                 pass
 
     def shutdown(self) -> None:
+        """Stop everything. Unfinished downloads keep their files (they
+        continue next time, see gui.settings.load_downloads)."""
         with self._lock:
             for torrent_id in list(self._entries):
-                self._entries[torrent_id].cancelled = True
                 self.remove(torrent_id)
             try:
                 self._session.pause()

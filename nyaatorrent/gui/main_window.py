@@ -12,6 +12,8 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QObject, QStringListModel, Qt, QTimer
 from PySide6.QtGui import QCloseEvent, QIcon
 from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
     QComboBox,
     QCompleter,
     QFileDialog,
@@ -33,6 +35,7 @@ from PySide6.QtWidgets import (
 from nyaatorrent.backend import categories
 from nyaatorrent.backend.library import Library, is_finished
 from nyaatorrent.backend.models import SearchResult
+from nyaatorrent.backend.search import SEARCH_FILTERS
 from nyaatorrent.backend.torrent_service import TorrentService
 from nyaatorrent.gui.easter_egg import EasterEggController
 from nyaatorrent.gui.home_page import HomePage
@@ -47,14 +50,19 @@ from nyaatorrent.gui.settings import (
     SEARCH_HISTORY_LIMIT,
     SORT_OPTIONS,
     SUBTITLE_LANGUAGE_OPTIONS,
+    UI_SCALE_OPTIONS,
+    VIDEO_PLAYER_OPTIONS,
     buffer_bytes,
     cache_limit_bytes,
+    load_downloads,
     load_search_history,
     load_settings,
     read_ahead_seconds,
+    save_downloads,
     save_search_history,
     save_settings,
 )
+from nyaatorrent.gui.smooth_scroll import SmoothScroller, install_smooth_scrolling
 from nyaatorrent.gui.styles import (
     SIDEBAR_W,
     SkyBackground,
@@ -65,13 +73,27 @@ from nyaatorrent.gui.styles import (
     sun_icon,
 )
 from nyaatorrent.gui.task_manager import TaskManager
-from nyaatorrent.gui.utils import format_time, parse_size_mib, safe_int, truncate
+from nyaatorrent.gui.utils import (
+    episode_label,
+    format_time,
+    parse_size_mib,
+    safe_int,
+    truncate,
+)
 from nyaatorrent.gui.widgets import DownloadRow, ResultCard
-from nyaatorrent.streaming.cache import cache_usage, mark_used, prune_cache
+from nyaatorrent.streaming.cache import (
+    cache_usage,
+    mark_used,
+    part_file_name,
+    prune_cache,
+)
 from nyaatorrent.streaming.engine import StreamSession
+from nyaatorrent.streaming.episodes import info_hash, torrent_url
 from nyaatorrent.streaming.local import LocalSource, has_videos
 from nyaatorrent.streaming.player import STREAM_CACHE_DIR, PlayerView
 from nyaatorrent.streaming.server import StreamServer
+from nyaatorrent.streaming.vlc_backend import vlc_available
+from nyaatorrent.streaming.warmup import TorrentWarmer
 
 ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
 
@@ -103,8 +125,11 @@ class ActiveDownload:
     row: DownloadRow
     name: str
     magnet: str
+    folder: str = ""  # the download folder it was started in
     completed: bool = False
+    paused: bool = False
     path: str | None = None  # where the files ended up, known once complete
+    disk_name: str = ""  # the torrent's own name, known once it has metadata
 
 
 class MainWindow(QMainWindow):
@@ -122,6 +147,9 @@ class MainWindow(QMainWindow):
         self._result_cards: list[ResultCard] = []
         self._latest_search_id: str | None = None
         self._search_counter = 0
+        # Set when the Search page opens showing an earlier search: the first
+        # click into the box clears it for a new one (typing on the page doesn't)
+        self._clear_on_edit = False
 
         # Download state
         self.active_downloads: dict[int, ActiveDownload] = {}
@@ -141,6 +169,17 @@ class MainWindow(QMainWindow):
         self.torrent_service = TorrentService(active_downloads=concurrent)
         self.tasks = TaskManager(self.torrent_service)
         self.tasks.set_max_concurrent_downloads(concurrent)
+        # Gets a torrent ready while you look at it, so Watch starts at once
+        self.warmer = TorrentWarmer(
+            self.torrent_service.session,
+            STREAM_CACHE_DIR,
+            prebuffer=lambda: buffer_bytes(self.settings["buffer_size"]),
+            enabled=lambda: bool(self.settings.get("prewarm_torrents", True)),
+        )
+        self._warm_timer = QTimer(self)
+        self._warm_timer.setInterval(2000)
+        self._warm_timer.timeout.connect(self.warmer.maintain)
+        self._warm_timer.start()
         self.tasks.task_result.connect(self._on_task_result)
         self.tasks.task_progress.connect(self._on_task_progress)
         self.tasks.task_error.connect(self._on_task_error)
@@ -161,7 +200,10 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._build_content(), stretch=1)
 
         self._apply_theme()
-        self._navigate_to(HOME_PAGE)
+        self._scroller: SmoothScroller | None = None
+        self._apply_lite_mode()
+        self._navigate_to(SEARCH_PAGE if self._lite() else HOME_PAGE)
+        self._restore_downloads()  # before the scan, so they aren't listed twice
         self._scan_download_folder()
         self._prune_stream_cache()  # leftovers from last time, if over the limit
 
@@ -275,6 +317,17 @@ class MainWindow(QMainWindow):
         self.subcategory_box = self._combo([], "", self._on_subcategory_change)
         self._fill_subcategories(self.settings["default_subcategory"])
         bar.addWidget(self.subcategory_box)
+
+        self.filter_box = self._combo(
+            list(SEARCH_FILTERS),
+            self.settings["search_filter"],
+            partial(self._save_setting, "search_filter"),
+        )
+        self.filter_box.setToolTip(
+            "Trusted only: uploads by Nyaa's trusted users (green on the site).\n"
+            "No remakes: hide re-uploads of other groups' releases (red)."
+        )
+        bar.addWidget(self.filter_box)
 
         bar.addWidget(self._button("Search", self._search, "primary"))
 
@@ -400,9 +453,52 @@ class MainWindow(QMainWindow):
         form.setLabelAlignment(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         )
+        app_title = QLabel("App")
+        app_title.setObjectName("sectionTitle")
+        form.addRow(app_title)
+        self.lite_check = QCheckBox("Make the app lighter")
+        self.lite_check.setChecked(bool(self.settings["lite_mode"]))
+        self.lite_check.toggled.connect(self._on_lite_mode_toggle)
+        form.addRow("Lite mode", self.lite_check)
+        self.ui_scale_box = self._combo(
+            UI_SCALE_OPTIONS,
+            self.settings["ui_scale"],
+            partial(self._save_setting, "ui_scale"),
+            width=220,
+        )
+        form.addRow("Interface size", self.ui_scale_box)
+        lite_hint = QLabel(
+            "Lite mode skips everything from AniList (covers, show details, the "
+            "Home page) and smooth scrolling: less network use, memory and CPU. "
+            "Search, watching and downloads work the same.\n"
+            "Interface size: makes everything bigger or smaller; restart the "
+            "app to apply it."
+        )
+        lite_hint.setWordWrap(True)
+        lite_hint.setObjectName("hint")
+        form.addRow(lite_hint)
+
         section = QLabel("Player")
         section.setObjectName("sectionTitle")
         form.addRow(section)
+        self.video_player_box = self._combo(
+            VIDEO_PLAYER_OPTIONS,
+            self.settings["video_player"],
+            partial(self._save_setting, "video_player"),
+            width=220,
+        )
+        form.addRow("Video player", self.video_player_box)
+        player_hint = QLabel(
+            "VLC plays nearly every release (10-bit video, any audio, styled "
+            "subtitles). Qt is lighter but can't play some files. "
+            "Applies the next time you press Watch."
+            if vlc_available()
+            else "VLC wasn't found, so Qt's player is used. Install VLC (64-bit) "
+            "to play nearly every release."
+        )
+        player_hint.setWordWrap(True)
+        player_hint.setObjectName("hint")
+        form.addRow(player_hint)
         self.audio_language_box = self._combo(
             AUDIO_LANGUAGE_OPTIONS,
             self.settings["audio_language"],
@@ -417,6 +513,12 @@ class MainWindow(QMainWindow):
             width=220,
         )
         form.addRow("Default subtitles", self.subtitle_language_box)
+        self.auto_next_check = QCheckBox("Start the next episode when one ends")
+        self.auto_next_check.setChecked(bool(self.settings["auto_play_next"]))
+        self.auto_next_check.toggled.connect(
+            partial(self._save_setting, "auto_play_next")
+        )
+        form.addRow("Auto-play next episode", self.auto_next_check)
         hint = QLabel(
             "Used when an episode starts. If a file has no track in that "
             "language, its own default is used. Full subtitles are preferred "
@@ -450,6 +552,12 @@ class MainWindow(QMainWindow):
             width=220,
         )
         form.addRow("Keep watched episodes", self.cache_box)
+        self.prewarm_check = QCheckBox("Start videos faster")
+        self.prewarm_check.setChecked(bool(self.settings["prewarm_torrents"]))
+        self.prewarm_check.toggled.connect(
+            partial(self._save_setting, "prewarm_torrents")
+        )
+        form.addRow("Fast start", self.prewarm_check)
         cache_row = QHBoxLayout()
         cache_row.setSpacing(12)
         clear_cache = self._button("Clear cache", self._clear_stream_cache)
@@ -468,13 +576,20 @@ class MainWindow(QMainWindow):
             "Keep watched episodes: instead of deleting a stream when you stop, "
             "keep recent ones on disk so rewatching or resuming starts "
             "instantly. The oldest are removed first.\n"
+            "Fast start: Watch gets the episode list from Nyaa instead of waiting "
+            "for peers, and opening a result's details or episodes connects to its "
+            "peers and fetches the first few MB, so Watch starts almost at once. "
+            "Your IP is visible to that torrent's peers, as when watching. Off: "
+            "nothing happens until you press Watch.\n"
             "Changes apply the next time you press Watch."
         )
         buffer_hint.setWordWrap(True)
         buffer_hint.setObjectName("hint")
         form.addRow(buffer_hint)
-        layout.addWidget(card)
-        layout.addStretch()
+        # Scrolls when the window is too short, instead of squashing the rows
+        scroll, rows = self._scroll_list(0)
+        rows.insertWidget(0, card)
+        layout.addWidget(scroll, 1)
         return page
 
     @staticmethod
@@ -523,7 +638,12 @@ class MainWindow(QMainWindow):
 
     # ── Navigation and theme ──────────────────────────────────────────────────
 
-    def _navigate_to(self, index: int) -> None:
+    def _navigate_to(self, index: int, auto_search: bool = True) -> None:
+        previous = self.stacked.currentIndex()
+        if index == SEARCH_PAGE and previous not in (SEARCH_PAGE, PLAYER_PAGE):
+            self._on_search_page_opened(auto_search)
+        if index == HOME_PAGE and self._lite():
+            index = SEARCH_PAGE  # no Home page (AniList) in Lite mode
         if index == HOME_PAGE:
             self.home_page.load_once()
         if index == SETTINGS_PAGE:
@@ -534,6 +654,30 @@ class MainWindow(QMainWindow):
         for i, btn in enumerate(self.nav_buttons):
             btn.setProperty("active", i == index)
         self._refresh_nav_styles()
+
+    def _lite(self) -> bool:
+        return bool(self.settings.get("lite_mode", False))
+
+    def _on_lite_mode_toggle(self, on: bool) -> None:
+        self._save_setting("lite_mode", on)
+        self._apply_lite_mode()
+        # Redraw cards with (or without) AniList covers and details
+        self._render_results()
+        self._refresh_favorites()
+
+    def _apply_lite_mode(self) -> None:
+        """Lite mode: no Home page (AniList lists and posters) and no smooth
+        scrolling (it watches every input event)."""
+        lite = self._lite()
+        self.nav_buttons[HOME_PAGE].setVisible(not lite)
+        app = QApplication.instance()
+        if lite and self._scroller is not None:
+            app.removeEventFilter(self._scroller)
+            self._scroller = None
+        elif not lite and self._scroller is None:
+            self._scroller = install_smooth_scrolling(app)
+        if lite and self.stacked.currentIndex() == HOME_PAGE:
+            self._navigate_to(SEARCH_PAGE)
 
     def _refresh_nav_styles(self) -> None:
         # Qt only re-evaluates [active="true"] selectors after a re-polish
@@ -569,8 +713,15 @@ class MainWindow(QMainWindow):
     # ── Stream cache ──────────────────────────────────────────────────────────
 
     def _active_cache_entries(self) -> set[str]:
-        entry = self._player.cache_entry() if self._player else None
-        return {entry} if entry else set()
+        # Warm torrents write into the cache folder too: leave them alone
+        keep = self.warmer.cache_entries()
+        if self._player is not None:
+            if entry := self._player.cache_entry():
+                keep.add(entry)
+            handle = getattr(self._player.stream, "handle", None)  # not local files
+            if handle is not None and not self._player.stream.closed:
+                keep.add(part_file_name(handle))  # its pieces shared with other files
+        return keep
 
     def _prune_stream_cache(self) -> None:
         """Keep the stream cache within the chosen size (never touching what's
@@ -604,7 +755,7 @@ class MainWindow(QMainWindow):
         return categories.category_id(self.category_box.currentText())
 
     def _fill_subcategories(self, preferred: str = "") -> None:
-        names = categories.subcategory_names(self._selected_category_id()) or ["All"]
+        names = categories.subcategory_names(self._selected_category_id())
         current = preferred or self.subcategory_box.currentText()
         self.subcategory_box.blockSignals(True)
         self.subcategory_box.clear()
@@ -645,8 +796,16 @@ class MainWindow(QMainWindow):
         """Search nyaa's Anime category for `keyword` (from the home page)."""
         self.keyword_entry.setText(keyword)
         self.category_box.setCurrentText("Anime")
-        self._navigate_to(SEARCH_PAGE)
+        self._navigate_to(SEARCH_PAGE, auto_search=False)
         self._search()
+
+    def _on_search_page_opened(self, auto_search: bool) -> None:
+        nothing_yet = self._latest_search_id is None and not self.keyword_entry.text()
+        if auto_search and nothing_yet and self.search_history:
+            # First visit since the app started: show the last search again
+            self.keyword_entry.setText(self.search_history[0])
+            self._search()
+        self._clear_on_edit = bool(self.keyword_entry.text().strip())
 
     def _search(self) -> None:
         keyword = self.keyword_entry.text().strip()
@@ -664,7 +823,12 @@ class MainWindow(QMainWindow):
         self._search_counter += 1
         self._latest_search_id = f"search:{self._search_counter}"
         self.tasks.submit_search(
-            self._latest_search_id, category, subcategory, keyword, limit
+            self._latest_search_id,
+            category,
+            subcategory,
+            keyword,
+            limit,
+            SEARCH_FILTERS.get(self.filter_box.currentText(), 0),
         )
 
     def _show_results(self, results: list[SearchResult]) -> None:
@@ -713,12 +877,16 @@ class MainWindow(QMainWindow):
             self._search()
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        if (
-            watched is self.keyword_entry
-            and event.type() == QEvent.Type.MouseButtonPress
-            and self.search_history
-        ):
-            QTimer.singleShot(0, self._show_history_popup)
+        if watched is self.keyword_entry:
+            if event.type() == QEvent.Type.FocusIn and event.reason() not in (
+                Qt.FocusReason.ActiveWindowFocusReason,  # just back in the app
+                Qt.FocusReason.PopupFocusReason,  # the history list closed
+            ):
+                if self._clear_on_edit:  # back on the page: start a new search
+                    self._clear_on_edit = False
+                    self.keyword_entry.clear()
+            if event.type() == QEvent.Type.MouseButtonPress and self.search_history:
+                QTimer.singleShot(0, self._show_history_popup)
         return super().eventFilter(watched, event)
 
     def _show_history_popup(self) -> None:
@@ -736,10 +904,20 @@ class MainWindow(QMainWindow):
             self._toggle_favorite,
             is_favorite=self.library.is_favorite(result.magnet),
             info=self._watch_info(result.magnet),
-            details=True,
+            details=not self._lite(),  # Lite mode: no AniList covers or details
+            progress=self.library.last_watched(result.magnet),
+            cache_dir=STREAM_CACHE_DIR,
         )
         card.expanded.connect(self._on_card_expanded)
+        card.interested.connect(self._prewarm)
         return card
+
+    def _prewarm(self, result: SearchResult) -> None:
+        if not result.magnet:
+            return
+        progress = self.library.last_watched(result.magnet)
+        hint = progress["episode"] if progress and not is_finished(progress) else None
+        self.warmer.warm(result.magnet, torrent_url(result), hint)
 
     def _on_card_expanded(self, card: ResultCard) -> None:
         """One open card at a time: fold the others in the same list."""
@@ -751,10 +929,11 @@ class MainWindow(QMainWindow):
         progress = self.library.last_watched(magnet)
         if not progress:
             return ""
+        name = episode_label(progress["episode_name"])
         if is_finished(progress):
-            return f"Watched: {progress['episode_name']}"
+            return f"Watched: {name}"
         position = format_time(progress["position"])
-        return f"Last watched: {progress['episode_name']} at {position}"
+        return f"Last watched: {name} at {position}"
 
     def _toggle_favorite(self, card: ResultCard) -> None:
         magnet = card.result.magnet
@@ -810,14 +989,77 @@ class MainWindow(QMainWindow):
             return
 
         self._save_download_dir()
+        self.warmer.discard(magnet)  # it may be warm (added for streaming)
+        self._start_download(magnet, name, folder)
+
+    def _start_download(
+        self,
+        magnet: str,
+        name: str,
+        folder: str,
+        paused: bool = False,
+        disk_name: str = "",
+    ) -> None:
         self._download_counter += 1
         dl_id = self._download_counter
         row = DownloadRow(name, in_progress=True)
         row.cancel_button.clicked.connect(lambda: self._cancel_download(dl_id))
+        row.pause_button.clicked.connect(lambda: self._toggle_download_pause(dl_id))
+        row.set_paused(paused)
         self.downloads_layout.insertWidget(0, row)
-        self.active_downloads[dl_id] = ActiveDownload(row, name, magnet)
+        self.active_downloads[dl_id] = ActiveDownload(
+            row, name, magnet, folder=folder, paused=paused, disk_name=disk_name
+        )
         self._update_download_counts()
-        self.tasks.submit_download(dl_id, magnet, folder)
+        self.tasks.submit_download(dl_id, magnet, folder, paused=paused)
+        self._save_downloads()
+
+    def _restore_downloads(self) -> None:
+        """Continue the downloads that were unfinished when the app closed.
+        libtorrent checks what's already on disk, so they pick up where they
+        left off."""
+        # Oldest first, as they were started: same queue order, and (each new
+        # row goes on top) the same order on screen
+        for item in load_downloads():
+            if not any(
+                dl.magnet == item["magnet"] for dl in self.active_downloads.values()
+            ):
+                self._start_download(
+                    item["magnet"],
+                    item["name"],
+                    item["folder"],
+                    item["paused"],
+                    # Known from last time: the folder scan mustn't list its
+                    # partial files as a finished item (a paused download
+                    # never gets its metadata to tell us again)
+                    item["disk_name"],
+                )
+
+    def _save_downloads(self) -> None:
+        save_downloads(
+            [
+                {
+                    "magnet": dl.magnet,
+                    "name": dl.name,
+                    "folder": dl.folder,
+                    "paused": dl.paused,
+                    "disk_name": dl.disk_name,
+                }
+                for _dl_id, dl in sorted(self.active_downloads.items())
+                if not dl.completed and dl.folder
+            ]
+        )
+
+    def _toggle_download_pause(self, dl_id: int) -> None:
+        dl = self.active_downloads.get(dl_id)
+        if not dl or dl.completed:
+            return
+        dl.paused = not dl.paused
+        dl.row.set_paused(dl.paused)
+        if not dl.paused:
+            dl.row.set_status("Resuming...", "warn")
+        self.tasks.set_download_paused(dl_id, dl.paused)
+        self._save_downloads()
 
     @staticmethod
     def _find_in_folder(folder: str, name: str) -> str | None:
@@ -834,6 +1076,8 @@ class MainWindow(QMainWindow):
             return
         if dl.row.cancel_button:
             dl.row.cancel_button.setEnabled(False)
+        if dl.row.pause_button:
+            dl.row.pause_button.setEnabled(False)
         dl.row.set_status("Cancelling...", "error")
         # Last: a download still waiting in the queue reports "Cancelled" right away
         self.tasks.cancel_download(dl_id)
@@ -851,32 +1095,54 @@ class MainWindow(QMainWindow):
 
     # ── Streaming ─────────────────────────────────────────────────────────────
 
-    def _watch(self, result: SearchResult) -> None:
+    def _watch(self, result: SearchResult, episode: str | None = None) -> None:
+        """Stream a result; `episode` is the path of the one to start with."""
         if not result.magnet:
             QMessageBox.warning(
                 self, "Error", "No magnet link available for this torrent."
             )
             return
+        if self._player is not None and self._player.plays_torrent(
+            info_hash(result.magnet)
+        ):
+            # Already streaming it: switch episodes instead of starting over
+            self._player.play_episode(episode)
+            self._navigate_to(PLAYER_PAGE)
+            return
         if not self._release_player():
             return
+        fast = bool(self.settings.get("prewarm_torrents", True))
+        borrowed = self.torrent_service.borrow(result.magnet)
+        if borrowed is not None:
+            # Downloading it: watch the download as it comes in
+            torrent_id, handle, folder = borrowed
+            on_close = partial(self.torrent_service.give_back, torrent_id)
+        else:
+            folder, handle = str(STREAM_CACHE_DIR), self.warmer.take(result.magnet)
+            on_close = None
         try:
             stream = StreamSession(
                 self.torrent_service.session,
                 result.magnet,
-                str(STREAM_CACHE_DIR),
+                folder,
                 prebuffer=buffer_bytes(self.settings["buffer_size"]),
                 read_ahead_seconds=read_ahead_seconds(self.settings["read_ahead"]),
+                torrent_url=torrent_url(result) if fast else None,
+                handle=handle,
+                on_close=on_close,
             )
-        except RuntimeError as exc:  # e.g. it is already being downloaded
+        except RuntimeError as exc:
+            if on_close is not None:
+                on_close()
             QMessageBox.warning(self, "Can't stream", f"Couldn't start:\n{exc}")
             return
-        self._open_player(stream, result.name, result.magnet)
+        self._open_player(stream, result.name, result.magnet, episode)
 
     def _watch_local(self, path: str, key: str) -> None:
         """Play a finished download. `key` identifies it for resume: the magnet
         when known (shared with streaming), otherwise the path."""
         if not os.path.exists(path):
-            QMessageBox.warning(self, "Can't play", f"Not found:\n{path}")
+            self._warn_plain("Can't play", f"Not found:\n{path}")
             return
         if not self._release_player():
             return
@@ -896,7 +1162,11 @@ class MainWindow(QMainWindow):
         return self._stop_current_player()
 
     def _open_player(
-        self, stream: StreamSession | LocalSource, title: str, key: str
+        self,
+        stream: StreamSession | LocalSource,
+        title: str,
+        key: str,
+        start_episode: str | None = None,
     ) -> None:
         if self._stream_server is None:
             self._stream_server = StreamServer()
@@ -910,6 +1180,7 @@ class MainWindow(QMainWindow):
             # Streams stay in the cache on Stop when a cache size is set
             keep_files=isinstance(stream, StreamSession)
             and cache_limit_bytes(self.settings["cache_size"]) > 0,
+            start_episode=start_episode,
         )
         self._player.stopped.connect(self._close_player)
         self._player.fullscreen_changed.connect(self._on_player_fullscreen)
@@ -992,6 +1263,11 @@ class MainWindow(QMainWindow):
         # Don't show a second row for something we are downloading or deleting
         busy = {_normalize(dl.name) for dl in self.active_downloads.values()}
         busy |= {
+            _normalize(dl.disk_name)
+            for dl in self.active_downloads.values()
+            if dl.disk_name and not dl.completed
+        }
+        busy |= {
             _normalize(os.path.basename(path))
             for path, _row in self._pending_deletes.values()
         }
@@ -1009,6 +1285,17 @@ class MainWindow(QMainWindow):
                     self.downloads_layout.count() - 1, row
                 )
         self._update_download_counts()
+
+    def _note_disk_name(self, dl: ActiveDownload, name: str) -> None:
+        """The torrent's own name is known: drop a row the folder scan made for
+        its partial files (it is still downloading)."""
+        if dl.disk_name == name:
+            return
+        dl.disk_name = name
+        self._save_downloads()  # remembered for the next start (see restore)
+        row = self._existing_rows.get(_normalize(name))
+        if row is not None:
+            self._remove_row(row)
 
     def _all_download_rows(self) -> list[DownloadRow]:
         return [*self._existing_rows.values()] + [
@@ -1054,18 +1341,42 @@ class MainWindow(QMainWindow):
         for row in existing:
             self._delete_path(os.path.join(folder, row.real_name), row)
         for dl_id, dl in active:
-            if dl.completed:
-                self._delete_path(dl.path or os.path.join(folder, dl.name), dl.row)
+            if dl.completed and dl.path:
+                self._delete_path(dl.path, dl.row)
+            elif dl.completed:
+                # Failed download: its files are under the torrent's name in
+                # the folder it was started in. The name can come from the
+                # (anyone's) Nyaa title: only ever a plain name in that folder,
+                # never "..", "C:" or "a/../.." pointing somewhere else.
+                name = dl.disk_name or dl.name
+                if name == os.path.basename(name) and name.strip(". "):
+                    self._delete_path(os.path.join(dl.folder or folder, name), dl.row)
+                else:
+                    self._remove_row(dl.row)
             else:
                 self._cancel_download(dl_id)  # cancelling also deletes partial files
 
     def _delete_path(self, target: str, row: DownloadRow | None = None) -> None:
         """Delete exactly `target` from disk in the background."""
+        real = os.path.realpath(target)
+        protected = {
+            os.path.normcase(os.path.realpath(self._download_dir())),
+            os.path.normcase(os.path.realpath(os.path.expanduser("~"))),
+        }
+        # Nor anything that contains them (a parent folder, a drive root)
+        inside = os.path.normcase(real).rstrip("\\/") + os.sep
+        if (
+            os.path.normcase(real) in protected
+            or any(path.startswith(inside) for path in protected)
+            or os.path.dirname(real) == real
+        ):
+            self._warn_plain("Not deleted", f"Refusing to delete this folder:\n{real}")
+            return
         if not os.path.exists(target):
             if row:
                 self._remove_row(row)
             else:
-                QMessageBox.warning(self, "Not Found", f"File not found:\n{target}")
+                self._warn_plain("Not Found", f"File not found:\n{target}")
             return
         self._delete_counter += 1
         task_id = f"delete:{self._delete_counter}"
@@ -1119,7 +1430,18 @@ class MainWindow(QMainWindow):
             return
 
         status = payload.get("status")
-        if status == "queued":
+        # Only with metadata: before it, the name is just the magnet's dn (the
+        # title), which would replace the real name remembered from last time
+        if payload.get("name") and status == "downloading":
+            self._note_disk_name(dl, payload["name"])
+        if status == "paused":
+            # A late report from before the user pressed Resume must not flip
+            # the button back to "Resume" (pressing it would then pause again)
+            if dl.paused:
+                dl.row.set_paused(True)
+            if "progress" in payload:
+                dl.row.set_progress(payload["progress"])
+        elif status == "queued":
             dl.row.set_status("Queued...", "warn")
         elif status == "fetching_metadata":
             dl.row.set_status("Fetching metadata...", "warn")
@@ -1144,6 +1466,7 @@ class MainWindow(QMainWindow):
                     partial(self._watch_local, dl.path, dl.magnet)
                 )
             self._update_download_counts()
+            self._save_downloads()
 
     def _on_task_error(self, task_type: str, task_id: object, msg: str) -> None:
         if task_type == "search":
@@ -1157,6 +1480,8 @@ class MainWindow(QMainWindow):
             cancelled = "cancelled" in msg.lower()
             text = "Cancelled" if cancelled else f"Error: {truncate(msg, 40)}"
             dl.row.set_status(text, "error")
+            dl.completed = True  # finished, if not well: not continued next time
+            self._save_downloads()
             QTimer.singleShot(
                 3000 if cancelled else 10000,
                 lambda: self._remove_download(task_id),
@@ -1170,11 +1495,15 @@ class MainWindow(QMainWindow):
             if row and not os.path.exists(target):  # already gone: just drop the row
                 self._remove_row(row)
             else:
-                QMessageBox.warning(
-                    self,
-                    "Error",
-                    f"Failed to delete '{os.path.basename(target)}':\n{msg}",
+                self._warn_plain(
+                    "Error", f"Failed to delete '{os.path.basename(target)}':\n{msg}"
                 )
+
+    def _warn_plain(self, title: str, text: str) -> None:
+        """A warning whose text (with torrent/file names) is never read as HTML."""
+        box = QMessageBox(QMessageBox.Icon.Warning, title, text, parent=self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.exec()
 
     # ── Shutdown ──────────────────────────────────────────────────────────────
 
@@ -1184,6 +1513,7 @@ class MainWindow(QMainWindow):
             return
         if self._stream_server:
             self._stream_server.shutdown()
+        self.warmer.close()
         self.home_page.shutdown()
         self.tasks.shutdown()
         self.settings.update(

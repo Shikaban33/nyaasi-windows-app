@@ -1,6 +1,10 @@
 """Nyaa.si categories and their subcategories, keyed by display name."""
 
+ALL_CATEGORIES = "All categories"
+ALL_SUBCATEGORIES = "All"
+
 CATEGORIES: dict[str, int] = {
+    ALL_CATEGORIES: 0,
     "Anime": 1,
     "Audio": 2,
     "Literature": 3,
@@ -39,9 +43,10 @@ def category_id(name: str) -> int:
 
 
 def subcategory_names(category: int) -> list[str]:
-    return list(SUBCATEGORIES.get(category, {}))
+    """ "All", then the category's subcategories."""
+    return [ALL_SUBCATEGORIES, *SUBCATEGORIES.get(category, {})]
 
 
 def subcategory_id(category: int, name: str) -> int:
-    """Return the id of a subcategory; unknown names fall back to the first one."""
-    return SUBCATEGORIES.get(category, {}).get(name, 1)
+    """Return the id of a subcategory; "All" (or an unknown name) is 0."""
+    return SUBCATEGORIES.get(category, {}).get(name, 0)

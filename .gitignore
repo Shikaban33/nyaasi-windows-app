@@ -208,3 +208,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# VLC for the built-in player (scripts/fetch_vlc.py)
+vendor/

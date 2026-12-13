@@ -9,6 +9,8 @@ from nyaatorrent.backend.storage import read_json, write_json
 
 SETTINGS_FILE = Path.home() / ".nyaatorrent_settings.json"
 SEARCH_HISTORY_FILE = Path.home() / ".nyaatorrent_search_history.json"
+# Unfinished downloads, continued when the app starts again
+DOWNLOADS_FILE = Path.home() / ".nyaatorrent_downloads.json"
 SEARCH_HISTORY_LIMIT = 20
 
 # Choices offered in the UI
@@ -33,6 +35,7 @@ TRACK_LANGUAGES = [
     "Vietnamese",
     "Thai",
     "Polish",
+    "Lithuanian",
 ]
 AUDIO_FILE_DEFAULT = "File default"
 SUBTITLES_OFF = "Off"
@@ -40,6 +43,13 @@ SUBTITLES_FIRST = "First track"
 AUDIO_LANGUAGE_OPTIONS = [AUDIO_FILE_DEFAULT, *TRACK_LANGUAGES]
 SUBTITLE_LANGUAGE_OPTIONS = [SUBTITLES_OFF, SUBTITLES_FIRST, *TRACK_LANGUAGES]
 
+# Interface size, in percent of normal (applied at startup)
+UI_SCALE_OPTIONS = ["70%", "80%", "90%", "100%", "110%", "125%", "140%", "160%"]
+
+# The built-in player's engine (VLC when its files are found)
+PLAYER_VLC = "VLC (plays everything)"
+PLAYER_QT = "Qt (lighter)"
+VIDEO_PLAYER_OPTIONS = [PLAYER_VLC, PLAYER_QT]
 # Streaming buffer: MB downloaded before playback starts
 BUFFER_SIZE_OPTIONS = ["2 MB", "5 MB", "10 MB", "20 MB", "50 MB"]
 DEFAULT_BUFFER_SIZE = "5 MB"
@@ -83,20 +93,41 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "default_subcategory": "English-translated",
     "default_limit": "20",
     "default_sort": "Default",
+    "search_filter": "No filter",
     "sort_ascending": False,
     "download_path": DEFAULT_DOWNLOAD_DIR,
     "max_concurrent_downloads": 2,
     "audio_language": AUDIO_FILE_DEFAULT,
     "subtitle_language": SUBTITLES_FIRST,
+    "auto_play_next": True,  # start the next episode of a batch when one ends
+    # Opening a result's details or episodes gets its torrent ready to play
+    # (connects to peers, fetches the start): Watch then starts almost at once
+    "prewarm_torrents": True,
+    # Lighter app: no AniList (covers, details, Home page) and no smooth scrolling
+    "lite_mode": False,
+    "ui_scale": "100%",
+    "video_player": PLAYER_VLC,
     "buffer_size": DEFAULT_BUFFER_SIZE,
     "read_ahead": DEFAULT_READ_AHEAD,
     "cache_size": DEFAULT_CACHE_SIZE,
 }
 
 
+# Settings of older versions that are gone (subtitles now have one fixed style)
+OBSOLETE_SETTINGS = (
+    "custom_subtitles",
+    "subtitle_color",
+    "subtitle_background",
+    "subtitle_edge",
+    "subtitle_size",
+)
+
+
 def load_settings() -> dict[str, Any]:
     data = read_json(SETTINGS_FILE)
     if isinstance(data, dict):
+        for key in OBSOLETE_SETTINGS:
+            data.pop(key, None)
         return {**DEFAULT_SETTINGS, **data}
     save_settings(DEFAULT_SETTINGS)
     return dict(DEFAULT_SETTINGS)
@@ -115,3 +146,36 @@ def load_search_history() -> list[str]:
 
 def save_search_history(history: list[str]) -> None:
     write_json(SEARCH_HISTORY_FILE, history[:SEARCH_HISTORY_LIMIT])
+
+
+def load_downloads() -> list[dict[str, Any]]:
+    """Unfinished downloads: [{"magnet", "name", "folder", "paused",
+    "disk_name"}] (disk_name: the torrent's own name, "" if not known yet)."""
+    data = read_json(DOWNLOADS_FILE)
+    if not isinstance(data, list):
+        return []
+    downloads = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        magnet, folder = item.get("magnet"), item.get("folder")
+        if (
+            isinstance(magnet, str)
+            and magnet.startswith("magnet:?")
+            and isinstance(folder, str)
+            and folder
+        ):
+            downloads.append(
+                {
+                    "magnet": magnet,
+                    "name": str(item.get("name") or "Unknown"),
+                    "folder": folder,
+                    "paused": bool(item.get("paused")),
+                    "disk_name": str(item.get("disk_name") or ""),
+                }
+            )
+    return downloads
+
+
+def save_downloads(downloads: list[dict[str, Any]]) -> None:
+    write_json(DOWNLOADS_FILE, downloads)

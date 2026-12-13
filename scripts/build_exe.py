@@ -19,6 +19,7 @@ ICON = ASSETS / "icon.ico"
 ICON_SOURCE = ASSETS / "anime_girl.png"  # used to regenerate icon.ico if missing
 ICON_SIZES = [(s, s) for s in (256, 128, 96, 64, 48, 32, 24, 16)]
 
+VLC_DIR = ROOT / "vendor" / "vlc"  # from scripts/fetch_vlc.py
 DIST = ROOT / "dist"
 BUILD = ROOT / "build"
 
@@ -64,6 +65,7 @@ def build() -> None:
         f"--add-data={ASSETS}{os.pathsep}nyaatorrent/assets",
         # Third-party packages PyInstaller doesn't fully detect on its own
         "--hidden-import=libtorrent",
+        "--hidden-import=vlc",
         "--hidden-import=lxml",
         "--hidden-import=urllib3",
         "--hidden-import=pydantic",
@@ -85,6 +87,23 @@ def build() -> None:
         shutil.copy2(exe, stable)
         print(f"\nDone! Executable at: {exe}")
         print(f"Copied to stable name: {stable}")
+        copy_vlc()
+
+
+def copy_vlc() -> None:
+    """Put VLC next to the exe (dist/vlc), where the built-in VLC player looks.
+    Kept outside the exe: unpacking ~150 MB on every start would be slow."""
+    if not (VLC_DIR / "libvlc.dll").is_file():
+        print(
+            "vendor/vlc not found: the exe uses an installed VLC, or Qt's player. "
+            "Run `uv run python scripts/fetch_vlc.py` to ship VLC with it."
+        )
+        return
+    target = DIST / "vlc"
+    if target.exists():
+        shutil.rmtree(target)
+    shutil.copytree(VLC_DIR, target)
+    print(f"Copied VLC to {target} (ship it next to the exe)")
 
 
 if __name__ == "__main__":

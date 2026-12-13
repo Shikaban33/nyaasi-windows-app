@@ -1,5 +1,6 @@
-"""A show's details (cover, score, genres, synopsis) from AniList, shown inside
-a result card that expands to reveal them (see ResultCard)."""
+"""A show's details (score, genres, synopsis) from AniList, shown inside a
+result card that expands to reveal them (see ResultCard, which shows the
+cover itself)."""
 
 from __future__ import annotations
 
@@ -20,10 +21,10 @@ from nyaatorrent.backend.anime_info import (
     AnimeInfo,
     RateLimitedError,
     fetch_anime_info,
-    fetch_image,
     guess_title,
 )
 from nyaatorrent.gui.styles import badge_style, palette
+from nyaatorrent.gui.utils import plain_tooltip
 
 COVER_W, COVER_H = 156, 222
 COVER_RADIUS = 14
@@ -31,8 +32,8 @@ SYNOPSIS_MAX_CHARS = 600
 
 
 class _Signals(QObject):
-    # request id, AnimeInfo or None, cover image bytes, error message
-    done = Signal(int, object, bytes, str)
+    # request id, AnimeInfo or None, error message
+    done = Signal(int, object, str)
 
 
 class _Lookup(QRunnable):
@@ -43,14 +44,9 @@ class _Lookup(QRunnable):
         self._signals = signals
 
     def run(self) -> None:
-        info, image, error = None, b"", ""
+        info, error = None, ""
         try:
             info = fetch_anime_info(self._title)
-            if info and info.cover_url:
-                try:
-                    image = fetch_image(info.cover_url)
-                except OSError:
-                    pass  # details without the cover are still useful
         except RateLimitedError as exc:
             error = str(exc)
         except OSError as exc:
@@ -58,7 +54,7 @@ class _Lookup(QRunnable):
         except (ValueError, KeyError) as exc:
             error = f"Unexpected answer from AniList: {exc}"
         try:
-            self._signals.done.emit(self._request_id, info, image, error)
+            self._signals.done.emit(self._request_id, info, error)
         except RuntimeError:
             pass  # the card was deleted meanwhile
 
@@ -122,12 +118,12 @@ class AnimeDetailsPanel(QWidget):
     """
 
     content_changed = Signal()
+    info_found = Signal(object)  # the AnimeInfo shown, e.g. after "Look up"
 
     def __init__(self, release_name: str, dark: bool) -> None:
         super().__init__()
         self._dark = dark
         self._info: AnimeInfo | None = None
-        self._image = b""
         self._request_id = 0
         self._signals = _Signals(self)
         self._signals.done.connect(self._on_lookup_done)
@@ -140,10 +136,14 @@ class AnimeDetailsPanel(QWidget):
         divider.setFixedHeight(1)
         layout.addWidget(divider)
 
+        # These show the title guessed from the (anyone's) torrent name: never
+        # read them as HTML (an <img> could make Qt load a network-share file)
         self.loading_label = QLabel()
+        self.loading_label.setTextFormat(Qt.TextFormat.PlainText)
         self.loading_label.setObjectName("hint")
         layout.addWidget(self.loading_label)
         self.message_label = QLabel()
+        self.message_label.setTextFormat(Qt.TextFormat.PlainText)
         self.message_label.setObjectName("hint")
         self.message_label.setWordWrap(True)
         layout.addWidget(self.message_label)
@@ -159,7 +159,7 @@ class AnimeDetailsPanel(QWidget):
         search.addStretch()
         self.query_entry = QLineEdit(guess_title(release_name))
         self.query_entry.setFixedSize(260, 32)
-        self.query_entry.setToolTip(f"Guessed from: {release_name}")
+        self.query_entry.setToolTip(plain_tooltip(f"Guessed from: {release_name}"))
         self.query_entry.returnPressed.connect(self.lookup)
         search.addWidget(self.query_entry)
         look_up = _link_button("Look up")
@@ -174,12 +174,6 @@ class AnimeDetailsPanel(QWidget):
         row = QHBoxLayout(page)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(20)
-
-        self.cover = QLabel()
-        self.cover.setObjectName("posterCover")
-        self.cover.setFixedSize(COVER_W, COVER_H)
-        self.cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        row.addWidget(self.cover, alignment=Qt.AlignmentFlag.AlignTop)
 
         right = QVBoxLayout()
         right.setSpacing(8)
@@ -201,6 +195,8 @@ class AnimeDetailsPanel(QWidget):
         self.extra_label.setObjectName("info")
         right.addWidget(self.extra_label)
         self.synopsis = QLabel()
+        # Unescaped from AniList's HTML: "&lt;img ...&gt;" would be a real tag
+        self.synopsis.setTextFormat(Qt.TextFormat.PlainText)
         self.synopsis.setWordWrap(True)
         self.synopsis.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.synopsis.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
@@ -248,7 +244,7 @@ class AnimeDetailsPanel(QWidget):
         self.content_changed.emit()
 
     def _on_lookup_done(
-        self, request_id: int, info: AnimeInfo | None, image: bytes, error: str
+        self, request_id: int, info: AnimeInfo | None, error: str
     ) -> None:
         if request_id != self._request_id:
             return  # an older lookup finishing late
@@ -262,9 +258,10 @@ class AnimeDetailsPanel(QWidget):
             )
             self._show_only(self.message_label)
         else:
-            self._info, self._image = info, image
+            self._info = info
             self._render()
             self._show_only(self.details)
+            self.info_found.emit(info)
 
     def _render(self) -> None:
         info = self._info
@@ -304,12 +301,9 @@ class AnimeDetailsPanel(QWidget):
         self.extra_label.setVisible(bool(extra))
 
         self.synopsis.setText(_short(info.synopsis) or "No synopsis available.")
-        self.synopsis.setToolTip(info.synopsis if len(info.synopsis) > 600 else "")
-        cover = rounded_cover(self._image)
-        if cover is not None:
-            self.cover.setPixmap(cover)
-        else:
-            self.cover.setText("No cover")
+        self.synopsis.setToolTip(
+            plain_tooltip(info.synopsis) if len(info.synopsis) > 600 else ""
+        )
         self.open_button.setVisible(bool(info.url))
         self.mal_button.setVisible(bool(info.mal_url))
 
@@ -333,5 +327,6 @@ class AnimeDetailsPanel(QWidget):
 
     @staticmethod
     def _open_url(url: str) -> None:
-        if url:
+        # Only web pages: never file:// or other schemes from fetched data
+        if url.startswith("https://"):
             QDesktopServices.openUrl(QUrl(url))

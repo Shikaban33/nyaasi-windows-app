@@ -9,6 +9,7 @@ dependencies = [
     "nyaapy>=0.7",
     "pydantic>=2.13.4",
     "pyside6>=6.11.1",
+    "python-vlc>=3.0.21203",
 ]
 
 [project.scripts]

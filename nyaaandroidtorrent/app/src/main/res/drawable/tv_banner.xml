@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android TV home screen banner (320x180) -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape>
+            <gradient android:angle="0" android:startColor="#060A1D" android:centerColor="#0F1638" android:endColor="#1E1947" />
+        </shape>
+    </item>
+    <item android:drawable="@drawable/tv_banner_art" />
+</layer-list>

@@ -1,0 +1,424 @@
+package com.nyaatorrent.ui.screens
+
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.VideoLibrary
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil3.compose.AsyncImage
+import com.nyaatorrent.data.AnimeInfo
+import com.nyaatorrent.data.SearchResult
+import com.nyaatorrent.data.episodeLabel
+import com.nyaatorrent.data.formatBytes
+import com.nyaatorrent.data.formatTime
+import com.nyaatorrent.data.formatWait
+import com.nyaatorrent.ui.AppViewModel
+import com.nyaatorrent.ui.CardActions
+import com.nyaatorrent.ui.DetailsState
+import com.nyaatorrent.ui.EpisodesState
+import com.nyaatorrent.torrent.VideoFile
+import com.nyaatorrent.ui.components.Badge
+import com.nyaatorrent.ui.components.ButtonKind
+import com.nyaatorrent.ui.components.Chip
+import com.nyaatorrent.ui.components.GlassCard
+import com.nyaatorrent.ui.components.HeartButton
+import com.nyaatorrent.ui.components.Hint
+import com.nyaatorrent.ui.components.PillButton
+import com.nyaatorrent.ui.components.KeyboardOnSelect
+import com.nyaatorrent.ui.components.focusRing
+import com.nyaatorrent.ui.theme.LocalPalette
+
+private const val EXPAND_MS = 380
+private val HeaderShape = RoundedCornerShape(12.dp)
+
+/**
+ * One torrent on a glass card. Tapping the card (or OK on its title with a TV
+ * remote) opens the show's details in place. The title and the buttons are
+ * separate focus stops, so the D-pad can reach Watch, Download and the heart.
+ */
+@Composable
+fun ResultCard(
+    result: SearchResult,
+    vm: AppViewModel,
+    actions: CardActions,
+    favorite: Boolean,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    info: String = "",
+    headerFocus: FocusRequester? = null,
+    watchFocus: FocusRequester? = null,
+) {
+    val p = LocalPalette.current
+    // Touch: a tap anywhere on the card that isn't a button (not focusable,
+    // so the remote skips it and goes to the title and the buttons)
+    val cardTap = Modifier.pointerInput(onToggleExpanded) { detectTapGestures { onToggleExpanded() } }
+    val ownWatchFocus = remember { FocusRequester() }
+    val watchButton = watchFocus ?: ownWatchFocus
+    var episodesOpen by remember(result.key) { mutableStateOf(false) }
+    val lite = vm.settings.collectAsStateWithLifecycle().value.liteMode
+    // Looking at it: get its torrent ready so Watch starts at once
+    LaunchedEffect(result.key, expanded, episodesOpen) {
+        if (expanded || episodesOpen) vm.prewarm(result)
+    }
+    GlassCard(Modifier.fillMaxWidth().then(cardTap), highlighted = expanded) {
+        Column(
+            Modifier
+                .then(if (headerFocus != null) Modifier.focusRequester(headerFocus) else Modifier)
+                .focusProperties { down = watchButton } // remote: title -> Watch
+                .focusRing(HeaderShape, grow = 1.01f)
+                .clip(HeaderShape)
+                .clickable(onClickLabel = if (expanded) "Hide details" else "Show details", onClick = onToggleExpanded)
+                .padding(4.dp),
+        ) {
+            Row {
+                if (!lite) { // Lite mode: no AniList covers
+                    CoverThumb(result.name, vm)
+                    Spacer(Modifier.width(14.dp))
+                }
+                Column(Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.Top) {
+                        Text(
+                            result.name, color = p.text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp,
+                            maxLines = if (expanded) 4 else 2, overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Icon(
+                            if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                            contentDescription = null, tint = p.muted,
+                            modifier = Modifier.padding(start = 6.dp).size(20.dp),
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Badge(result.size, p.primary)
+                        Badge("${result.seeders} seeders", p.ok)
+                        Badge("${result.leechers} leechers", p.warn)
+                        if (result.trusted) Badge("Trusted", p.ok)
+                        if (result.date.isNotEmpty()) Badge(result.date, p.muted)
+                    }
+                    if (info.isNotEmpty()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(info, color = p.primary, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            // Wraps on narrow phones instead of squeezing the buttons
+            FlowRow(
+                Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                PillButton(
+                    "Watch", { actions.onWatch(result) }, Modifier.focusRequester(watchButton),
+                    kind = ButtonKind.PRIMARY, icon = Icons.Filled.PlayArrow, compact = true,
+                )
+                PillButton("Download", { actions.onDownload(result) }, icon = Icons.Filled.Download, compact = true)
+                PillButton(
+                    "Episodes", { episodesOpen = !episodesOpen },
+                    icon = Icons.Filled.VideoLibrary, compact = true,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            HeartButton(favorite, { actions.onToggleFavorite(result) })
+        }
+        AnimatedVisibility(
+            visible = episodesOpen,
+            enter = expandVertically(tween(EXPAND_MS)) + fadeIn(tween(EXPAND_MS)),
+            exit = shrinkVertically(tween(EXPAND_MS)) + fadeOut(tween(EXPAND_MS / 2)),
+        ) {
+            EpisodeList(result, vm)
+        }
+        AnimatedVisibility(
+            visible = expanded && !lite, // Lite mode: no AniList details
+            enter = expandVertically(tween(EXPAND_MS)) + fadeIn(tween(EXPAND_MS)),
+            exit = shrinkVertically(tween(EXPAND_MS)) + fadeOut(tween(EXPAND_MS / 2)),
+        ) {
+            AnimeDetails(result.name, vm)
+        }
+    }
+}
+
+/** The torrent's video files; selecting one starts watching it. */
+@Composable
+private fun EpisodeList(result: SearchResult, vm: AppViewModel) {
+    val p = LocalPalette.current
+    val state by remember(result.key) { vm.episodesFor(result) }.collectAsStateWithLifecycle()
+    val history by vm.history.collectAsStateWithLifecycle()
+    val progress = history[result.key].orEmpty()
+    Column(Modifier.padding(top = 12.dp)) {
+        HorizontalDivider(color = p.edge)
+        Spacer(Modifier.height(10.dp))
+        when (val s = state) {
+            EpisodesState.Loading -> Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.size(18.dp), color = p.primary, strokeWidth = 2.dp)
+                Spacer(Modifier.width(10.dp))
+                Hint("Getting the episode list from Nyaa…")
+            }
+            is EpisodesState.Failed -> Column {
+                Hint(s.message, color = p.error)
+                Spacer(Modifier.height(8.dp))
+                Box { PillButton("Try again", { vm.loadEpisodes(result) }, compact = true) }
+            }
+            is EpisodesState.Loaded -> when (s.episodes.size) {
+                0 -> Hint("There are no video files in this torrent.")
+                1 -> Hint("Just one video in this torrent: press Watch to play it.")
+                else -> Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Hint("${s.episodes.size} episodes", Modifier.padding(bottom = 4.dp))
+                    val last = progress.firstOrNull()?.episodePath
+                    for (episode in s.episodes) {
+                        val saved = progress.firstOrNull { it.episodePath == episode.path }
+                        val status = when {
+                            saved == null -> ""
+                            saved.isFinished -> "Watched"
+                            else -> "at ${formatTime(saved.positionMs)}"
+                        }
+                        EpisodeRow(
+                            episode, status, watched = saved?.isFinished == true, current = episode.path == last,
+                        ) { vm.watchEpisode(result, episode) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private val ThumbShape = RoundedCornerShape(10.dp)
+
+/** The show's cover from AniList (looked up from the release name), small. */
+@Composable
+private fun CoverThumb(releaseName: String, vm: AppViewModel) {
+    val p = LocalPalette.current
+    val state by remember(releaseName) { vm.detailsFor(releaseName) }.collectAsStateWithLifecycle()
+    val info = (state as? DetailsState.Found)?.info
+    Box(
+        Modifier
+            .size(width = 56.dp, height = 80.dp)
+            .clip(ThumbShape)
+            .background(p.glassStrong),
+    ) {
+        if (info != null) {
+            AsyncImage(
+                model = info.thumbUrl.ifEmpty { info.coverUrl },
+                contentDescription = info.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.matchParentSize(),
+            )
+        }
+    }
+}
+
+private val EpisodeShape = RoundedCornerShape(10.dp)
+
+@Composable
+private fun EpisodeRow(episode: VideoFile, status: String, watched: Boolean, current: Boolean, onPlay: () -> Unit) {
+    val p = LocalPalette.current
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .focusRing(EpisodeShape)
+            .clip(EpisodeShape)
+            .background(if (current) p.glassStrong else androidx.compose.ui.graphics.Color.Transparent)
+            .clickable(onClickLabel = "Watch", onClick = onPlay)
+            .padding(horizontal = 8.dp, vertical = 8.dp),
+    ) {
+        Icon(
+            if (watched) Icons.Filled.CheckCircle else Icons.Filled.PlayArrow,
+            contentDescription = null,
+            tint = if (watched) p.ok else p.primary,
+            modifier = Modifier.size(18.dp),
+        )
+        Spacer(Modifier.width(10.dp))
+        Text(
+            episodeLabel(episode.name), color = if (watched) p.muted else p.text, fontSize = 13.sp,
+            maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
+        )
+        if (status.isNotEmpty()) {
+            Spacer(Modifier.width(8.dp))
+            Text(status, color = if (watched) p.ok else p.primary, fontSize = 12.sp)
+        }
+        Spacer(Modifier.width(8.dp))
+        Text(formatBytes(episode.size), color = p.muted, fontSize = 12.sp)
+    }
+}
+
+@Composable
+private fun AnimeDetails(releaseName: String, vm: AppViewModel) {
+    val p = LocalPalette.current
+    val state by remember(releaseName) { vm.detailsFor(releaseName) }.collectAsStateWithLifecycle()
+    Column(Modifier.padding(top = 12.dp)) {
+        HorizontalDivider(color = p.edge)
+        Spacer(Modifier.height(12.dp))
+        when (val s = state) {
+            DetailsState.Loading -> Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.size(18.dp), color = p.primary, strokeWidth = 2.dp)
+                Spacer(Modifier.width(10.dp))
+                Hint("Looking up on AniList…")
+            }
+            is DetailsState.Found -> InfoView(s.info)
+            is DetailsState.NotFound -> Hint("AniList doesn't know \"${s.query}\".")
+            is DetailsState.Failed -> Hint(s.message, color = p.error)
+        }
+        val query = when (val s = state) {
+            is DetailsState.Found -> s.query
+            is DetailsState.NotFound -> s.query
+            is DetailsState.Failed -> s.query
+            DetailsState.Loading -> ""
+        }
+        if (state !is DetailsState.Loading) LookupRow(query) { vm.lookup(releaseName, it) }
+    }
+}
+
+@Composable
+private fun InfoView(info: AnimeInfo) {
+    val p = LocalPalette.current
+    val context = LocalContext.current
+    var showAll by remember { mutableStateOf(false) }
+    Row {
+        Column(Modifier.weight(1f)) {
+            Text(info.title, color = p.text, fontSize = 20.sp, fontWeight = FontWeight.Light, lineHeight = 24.sp)
+            val subtitle = listOf(info.english, info.native).filter { it.isNotEmpty() && it != info.title }
+            if (subtitle.isNotEmpty()) Text(subtitle.joinToString(" · "), color = p.muted, fontSize = 12.sp)
+            Spacer(Modifier.height(8.dp))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                info.score?.let { Chip("★ $it%", p.warn) }
+                if (info.format.isNotEmpty()) Chip(info.format)
+                info.episodes?.let { Chip("$it episodes") }
+                if (info.season.isNotEmpty()) Chip(info.season)
+                if (info.status.isNotEmpty()) Chip(info.status)
+                if (info.studio.isNotEmpty()) Chip(info.studio)
+                if (info.nextEpisode != null && info.nextEpisodeIn != null) {
+                    Chip("Ep ${info.nextEpisode} in ${formatWait(info.nextEpisodeIn)}", p.ok)
+                }
+            }
+        }
+    }
+    if (info.genres.isNotEmpty()) {
+        Spacer(Modifier.height(10.dp))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            info.genres.forEach { Chip(it, p.primary) }
+        }
+    }
+    if (info.synopsis.isNotEmpty()) {
+        Spacer(Modifier.height(10.dp))
+        Text(
+            info.synopsis, color = p.muted, fontSize = 13.sp, lineHeight = 19.sp,
+            maxLines = if (showAll) Int.MAX_VALUE else 5, overflow = TextOverflow.Ellipsis,
+        )
+        if (info.synopsis.length > 300) {
+            Text(
+                if (showAll) "Show less" else "Read more",
+                color = p.primary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .padding(top = 4.dp)
+                    .focusRing(RoundedCornerShape(8.dp))
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { showAll = !showAll }
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+            )
+        }
+    }
+    Spacer(Modifier.height(12.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (info.url.isNotEmpty()) {
+            PillButton("Open on AniList", { context.openUrl(info.url) }, compact = true)
+        }
+        if (info.malUrl.isNotEmpty()) {
+            PillButton("Open on MyAnimeList", { context.openUrl(info.malUrl) }, compact = true)
+        }
+    }
+}
+
+@Composable
+private fun LookupRow(initial: String, onLookup: (String) -> Unit) {
+    val p = LocalPalette.current
+    var text by remember(initial) { mutableStateOf(initial) }
+    Spacer(Modifier.height(12.dp))
+    Hint("Not the right show?", Modifier.padding(bottom = 6.dp))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        KeyboardOnSelect(Modifier.weight(1f)) { fieldModifier ->
+            OutlinedTextField(
+                value = text,
+                onValueChange = { text = it },
+                singleLine = true,
+                shape = RoundedCornerShape(50),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { if (text.isNotBlank()) onLookup(text.trim()) }),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = p.primary, unfocusedBorderColor = p.edgeStrong,
+                    focusedContainerColor = p.field, unfocusedContainerColor = p.field,
+                    focusedTextColor = p.text, unfocusedTextColor = p.text, cursorColor = p.primary,
+                ),
+                modifier = fieldModifier,
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        Box { PillButton("Look up", { if (text.isNotBlank()) onLookup(text.trim()) }, compact = true) }
+    }
+}
+
+private fun android.content.Context.openUrl(url: String) {
+    runCatching {
+        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }.onFailure {
+        // Most TVs have no web browser
+        android.widget.Toast.makeText(this, "No web browser on this device", android.widget.Toast.LENGTH_SHORT).show()
+    }
+}

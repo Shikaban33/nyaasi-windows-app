@@ -1,0 +1,415 @@
+package com.nyaatorrent.ui
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.nyaatorrent.NyaaApp
+import com.nyaatorrent.data.AniList
+import com.nyaatorrent.data.AnimeInfo
+import com.nyaatorrent.data.AppSettings
+import com.nyaatorrent.data.HomeSection
+import com.nyaatorrent.data.NyaaClient
+import com.nyaatorrent.data.SearchResult
+import com.nyaatorrent.data.guessTitle
+import com.nyaatorrent.player.LocalSource
+import com.nyaatorrent.player.PlaybackSource
+import com.nyaatorrent.player.PlayerController
+import com.nyaatorrent.player.TorrentSource
+import com.nyaatorrent.torrent.DownloadItem
+import com.nyaatorrent.torrent.EpisodeList
+import com.nyaatorrent.torrent.StreamCache
+import com.nyaatorrent.torrent.StreamSession
+import com.nyaatorrent.torrent.VideoFile
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.IOException
+
+enum class Page(val label: String) { HOME("Home"), SEARCH("Search"), FAVORITES("Favorites"), DOWNLOADS("Downloads"), SETTINGS("Settings") }
+
+sealed interface HomeState {
+    data object Loading : HomeState
+    data class Loaded(val sections: List<HomeSection>) : HomeState
+    data class Failed(val message: String) : HomeState
+}
+
+data class SearchState(
+    val query: String = "",
+    val loading: Boolean = false,
+    val results: List<SearchResult> = emptyList(),
+    val error: String = "",
+    val searched: Boolean = false,
+)
+
+sealed interface DetailsState {
+    data object Loading : DetailsState
+    data class Found(val info: AnimeInfo, val query: String) : DetailsState
+    data class NotFound(val query: String) : DetailsState
+    data class Failed(val message: String, val query: String) : DetailsState
+}
+
+sealed interface EpisodesState {
+    data object Loading : EpisodesState
+    data class Loaded(val episodes: List<VideoFile>) : EpisodesState
+    data class Failed(val message: String) : EpisodesState
+}
+
+class AppViewModel(app: Application) : AndroidViewModel(app) {
+    private val container = (app as NyaaApp).container
+    val settings: StateFlow<AppSettings> = container.settings.state
+    val favorites = container.library.favorites
+    val history = container.library.history
+    val downloads = container.downloads.items
+    val downloadedFiles = container.downloads.files
+    val downloadDir: File get() = container.downloads.downloadDir
+
+    // Lite mode has no Home page (AniList): start on Search
+    val page = MutableStateFlow(if (container.settings.current.liteMode) Page.SEARCH else Page.HOME)
+
+    // ── Home ─────────────────────────────────────────────────────────────────
+
+    private val _home = MutableStateFlow<HomeState>(HomeState.Loading)
+    val home: StateFlow<HomeState> = _home.asStateFlow()
+    private var homeLoaded = false
+
+    fun loadHome(force: Boolean = false) {
+        if (homeLoaded && !force) return
+        homeLoaded = true
+        _home.value = HomeState.Loading
+        viewModelScope.launch {
+            _home.value = try {
+                HomeState.Loaded(AniList.homeSections())
+            } catch (e: IOException) {
+                homeLoaded = false
+                HomeState.Failed(e.message ?: "Couldn't reach AniList")
+            }
+        }
+    }
+
+    // ── Search ───────────────────────────────────────────────────────────────
+
+    private val _search = MutableStateFlow(SearchState())
+    val search: StateFlow<SearchState> = _search.asStateFlow()
+    private var searchJob: Job? = null
+
+    /**
+     * Set when the Search page opens showing an earlier search: the first
+     * tap into the box clears it for a new one. Searching and typing on the
+     * page keep the text.
+     */
+    private var clearQueryOnEdit = false
+
+    init {
+        viewModelScope.launch {
+            var previous = page.value
+            page.collect { current ->
+                if (current == Page.SEARCH && previous != Page.SEARCH) onSearchPageOpened()
+                previous = current
+            }
+        }
+    }
+
+    private fun onSearchPageOpened() {
+        val s = _search.value
+        if (!s.searched && !s.loading && s.query.isBlank()) {
+            // First visit since the app started: show the last search again
+            val last = settings.value.lastQuery
+            if (last.isNotBlank()) search(last)
+        }
+        clearQueryOnEdit = _search.value.query.isNotBlank()
+    }
+
+    /** The search box got focus: clear an earlier search (once per visit). */
+    fun startEditingQuery() {
+        if (clearQueryOnEdit) {
+            clearQueryOnEdit = false
+            setQuery("")
+        }
+    }
+
+    fun clearSearchHistory() = container.settings.update { it.copy(searchHistory = emptyList()) }
+
+    fun setQuery(query: String) {
+        _search.value = _search.value.copy(query = query)
+    }
+
+    fun search(query: String = _search.value.query) {
+        val s = settings.value
+        searchJob?.cancel()
+        _search.value = _search.value.copy(query = query, loading = true, error = "")
+        val term = query.trim().replace('\n', ' ')
+        if (term.isNotBlank() && (term != s.lastQuery || s.searchHistory.firstOrNull() != term)) {
+            container.settings.update {
+                it.copy(
+                    lastQuery = term,
+                    searchHistory = (listOf(term) + it.searchHistory.filter { old -> old != term })
+                        .take(com.nyaatorrent.data.SEARCH_HISTORY_LIMIT),
+                )
+            }
+        }
+        searchJob = viewModelScope.launch {
+            _search.value = try {
+                val results = NyaaClient.search(query, s.category, s.subcategory, s.filter, s.sort)
+                _search.value.copy(loading = false, results = results, searched = true)
+            } catch (e: IOException) {
+                _search.value.copy(loading = false, error = "Search failed: ${e.message}", searched = true)
+            }
+        }
+    }
+
+    /** From a home page poster: search anime for that show. */
+    fun searchFor(term: String) {
+        container.settings.update { it.copy(category = "Anime") }
+        page.value = Page.SEARCH
+        search(term)
+    }
+
+    fun updateSettings(change: (AppSettings) -> AppSettings) {
+        container.settings.update(change)
+    }
+
+    // ── Details ──────────────────────────────────────────────────────────────
+
+    private val details = mutableMapOf<String, MutableStateFlow<DetailsState>>()
+
+    /** AniList details for a result card (looked up the first time it opens). */
+    fun detailsFor(releaseName: String): StateFlow<DetailsState> {
+        details[releaseName]?.let { return it }
+        // Store the flow first: lookup() fills the one in the map
+        val flow = MutableStateFlow<DetailsState>(DetailsState.Loading)
+        details[releaseName] = flow
+        lookup(releaseName, guessTitle(releaseName))
+        return flow
+    }
+
+    fun lookup(releaseName: String, query: String) {
+        val flow = details.getOrPut(releaseName) { MutableStateFlow(DetailsState.Loading) }
+        flow.value = DetailsState.Loading
+        viewModelScope.launch {
+            flow.value = try {
+                AniList.details(query)?.let { DetailsState.Found(it, query) } ?: DetailsState.NotFound(query)
+            } catch (e: IOException) {
+                DetailsState.Failed(e.message ?: "Couldn't reach AniList", query)
+            }
+        }
+    }
+
+    // ── Episodes ─────────────────────────────────────────────────────────────
+
+    private val episodeLists = mutableMapOf<String, MutableStateFlow<EpisodesState>>()
+
+    /** A result's episodes (fetched from Nyaa the first time its list opens). */
+    fun episodesFor(result: SearchResult): StateFlow<EpisodesState> {
+        episodeLists[result.key]?.let { return it }
+        val flow = MutableStateFlow<EpisodesState>(EpisodesState.Loading)
+        episodeLists[result.key] = flow
+        loadEpisodes(result)
+        return flow
+    }
+
+    fun loadEpisodes(result: SearchResult) {
+        val flow = episodeLists.getOrPut(result.key) { MutableStateFlow(EpisodesState.Loading) }
+        flow.value = EpisodesState.Loading
+        viewModelScope.launch {
+            flow.value = try {
+                val metaDir = File(container.engine.streamDir, StreamSession.METADATA_DIR)
+                EpisodesState.Loaded(EpisodeList.load(result, metaDir))
+            } catch (e: IOException) {
+                EpisodesState.Failed(e.message ?: "Couldn't reach Nyaa")
+            }
+        }
+    }
+
+    // ── Library ──────────────────────────────────────────────────────────────
+
+    fun toggleFavorite(result: SearchResult) = container.library.toggleFavorite(result)
+    fun watchInfo(key: String) = container.library.watchInfo(key)
+
+    // ── Downloads ────────────────────────────────────────────────────────────
+
+    fun download(result: SearchResult) {
+        viewModelScope.launch {
+            // A warm torrent sits in the stream folder: drop it first
+            withContext(Dispatchers.IO) { container.warmer.discard(result.key, result.magnet) }
+            container.downloads.add(result.magnet, result.name)
+        }
+    }
+
+    /** Get [result]'s torrent ready (its details or episodes were opened). */
+    fun prewarm(result: SearchResult) {
+        val progress = container.library.lastWatched(result.key)
+        val hint = progress?.takeUnless { it.isFinished }?.episodePath
+        container.warmer.warm(result, hint)
+    }
+
+    fun pauseDownload(key: String) = container.downloads.pause(key)
+    fun resumeDownload(key: String) = container.downloads.resume(key)
+    fun removeDownload(key: String, deleteFiles: Boolean) = container.downloads.remove(key, deleteFiles)
+    fun deleteDownloadedFile(file: File) = container.downloads.deleteFile(file)
+    fun refreshDownloadedFiles() = container.downloads.refreshFiles()
+
+    // ── Stream cache ─────────────────────────────────────────────────────────
+
+    private val _cacheUsage = MutableStateFlow(0L)
+    val cacheUsage: StateFlow<Long> = _cacheUsage.asStateFlow()
+
+    fun refreshCacheUsage() {
+        viewModelScope.launch {
+            _cacheUsage.value = withContext(Dispatchers.IO) { StreamCache.usage(container.engine.streamDir) }
+        }
+    }
+
+    fun clearStreamCache() {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                StreamCache.prune(container.engine.streamDir, 0, keep = activeCacheEntries())
+            }
+            refreshCacheUsage()
+        }
+    }
+
+    fun setCacheSize(gb: Int) {
+        updateSettings { it.copy(cacheGb = gb) }
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                StreamCache.prune(container.engine.streamDir, gb * (1L shl 30), keep = activeCacheEntries())
+            }
+            refreshCacheUsage()
+        }
+    }
+
+    private fun activeCacheEntries(): Set<String> {
+        val stream = (_player.value?.let { currentSource as? TorrentSource })?.stream
+        // Its folder (or file) and libtorrent's ".<hash>.parts" file next to it
+        return listOfNotNull(stream?.cacheEntry(), stream?.partFileName()).toSet() + container.warmer.cacheEntries()
+    }
+
+    // ── Player ───────────────────────────────────────────────────────────────
+
+    private val _player = MutableStateFlow<PlayerController?>(null)
+    val player: StateFlow<PlayerController?> = _player.asStateFlow()
+    private var currentSource: PlaybackSource? = null
+    /** The download being watched while it downloads, if any (see DownloadManager.setWatched). */
+    private var watchedDownload: String? = null
+    /** The last closed player removing its torrent (see PlayerController.release). */
+    private var closing: Job? = null
+    /** Torrent whose stream is being set up (between Watch and the player opening). */
+    private var startingKey: String? = null
+
+    /** Stream a search result (or the running download of it). */
+    /** The search result last opened in the player: TV focus returns to it afterwards. */
+    var lastWatchedResult: String? = null
+        private set
+
+    fun watch(result: SearchResult) {
+        lastWatchedResult = result.key + result.name
+        watchMagnet(result.magnet, result.name, result = result)
+    }
+
+    /** Stream one episode of a batch, picked from the result's episode list. */
+    fun watchEpisode(result: SearchResult, episode: VideoFile) {
+        lastWatchedResult = result.key + result.name
+        watchMagnet(result.magnet, result.name, episode.path, result)
+    }
+
+    fun watchDownload(item: DownloadItem) = watchMagnet(item.magnet, item.name)
+
+    private fun watchMagnet(magnet: String, title: String, episodePath: String? = null, result: SearchResult? = null) {
+        val current = _player.value
+        if (current != null && current.playsTorrent(com.nyaatorrent.data.torrentKey(magnet))) {
+            // Already streaming it: switch episodes instead of starting over
+            // (re-adding a torrent that's still being removed leaves it without peers)
+            current.playEpisode(episodePath)
+            return
+        }
+        val startKey = com.nyaatorrent.data.torrentKey(magnet)
+        // A second tap while the first is still starting (fetching the .torrent can
+        // take seconds): both streams would share one libtorrent torrent, and the
+        // first player, closed when the second opens, would remove it under the second
+        if (startKey == startingKey) return
+        closePlayer()
+        startingKey = startKey
+        val previousClose = closing
+        viewModelScope.launch {
+            // The player just closed may still be removing this same torrent: taking
+            // it over now would hand the new stream a torrent removed a moment later
+            previousClose?.join()
+            val source = runCatching {
+                withContext(Dispatchers.IO) {
+                    val s = settings.value
+                    val key = com.nyaatorrent.data.torrentKey(magnet)
+                    // Marked watched first: a download finishing right now must not
+                    // leave the session between handing out its torrent and the mark
+                    container.downloads.setWatched(key, true)
+                    val existing = container.downloads.handleFor(key)
+                    if (existing == null) container.downloads.setWatched(key, false)
+                    // A warm torrent is taken over by the stream (engine.add returns it)
+                    container.warmer.take(key)
+                    if (s.prewarmTorrents && existing == null && result != null && container.engine.find(magnet) == null) {
+                        // Start with the file list from Nyaa's .torrent instead of
+                        // waiting for peers to send it (a few seconds at most)
+                        runCatching {
+                            EpisodeList.fetchTorrent(result, File(container.engine.streamDir, StreamSession.METADATA_DIR), quick = true)
+                        }
+                    }
+                    val stream = StreamSession(
+                        engine = container.engine,
+                        magnet = magnet,
+                        saveDir = if (existing != null) container.downloads.downloadDir else container.engine.streamDir,
+                        prebufferBytes = s.bufferMb * (1L shl 20),
+                        readAheadSeconds = s.readAheadSeconds,
+                        existing = existing,
+                    )
+                    if (existing != null) watchedDownload = key
+                    TorrentSource(stream, guessTitle(title))
+                }
+            }.getOrElse {
+                val key = com.nyaatorrent.data.torrentKey(magnet)
+                if (watchedDownload != key) container.downloads.setWatched(key, false)
+                container.warmer.release(key)
+                if (startingKey == startKey) startingKey = null
+                return@launch
+            }
+            if (startingKey == startKey) startingKey = null
+            openPlayer(source, episodePath)
+        }
+    }
+
+    /** Play a downloaded file or folder. */
+    fun watchLocal(file: File) {
+        closePlayer()
+        openPlayer(LocalSource(file))
+    }
+
+    private fun openPlayer(source: PlaybackSource, episodePath: String? = null) {
+        // Two Watch taps in a row: the first player (still starting when the
+        // second was pressed) must not keep playing unseen
+        if (_player.value != null) closePlayer()
+        currentSource = source
+        _player.value = PlayerController(
+            getApplication(), source, container.library, container.settings, container.engine.streamDir,
+            startEpisodePath = episodePath,
+            activeStreamEntries = ::activeCacheEntries,
+        )
+    }
+
+    fun closePlayer() {
+        // The torrent may be warmed again (once libtorrent removed it)
+        (currentSource as? TorrentSource)?.let { container.warmer.release(it.key) }
+        _player.value?.release()?.let { closing = it }
+        _player.value = null
+        currentSource = null
+        watchedDownload?.let { container.downloads.setWatched(it, false) }
+        watchedDownload = null
+    }
+
+    override fun onCleared() {
+        closePlayer()
+        super.onCleared()
+    }
+}

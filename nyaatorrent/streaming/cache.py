@@ -60,6 +60,14 @@ def _last_used(entry: Path) -> float:
 METADATA_DIR = ".meta"  # saved .torrent files (see engine.StreamSession)
 
 
+def part_file_name(handle: object) -> str:
+    """Top-level name of a torrent's libtorrent part file (".<info hash>.parts",
+    next to its folder): the pieces it shares with files not being downloaded.
+    Deleting it under a running torrent makes libtorrent fail with "file too
+    short" and pause the torrent, so it must be kept with the torrent."""
+    return f".{handle.info_hashes().get_best()}.parts"
+
+
 def _entries(cache_dir: Path) -> list[Path]:
     """Cached torrents: top-level files/folders except the metadata folder."""
     if not cache_dir.is_dir():
