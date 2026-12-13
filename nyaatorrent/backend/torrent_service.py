@@ -9,9 +9,16 @@ from typing import Any
 
 import libtorrent as lt
 
+# Public trackers added to every torrent so we find more peers. Dead ones are
+# harmless: libtorrent just skips them.
 EXTRA_TRACKERS = (
+    "http://nyaa.tracker.wf:7777/announce",
     "udp://tracker.opentrackr.org:1337/announce",
     "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://explodie.org:6969/announce",
 )
 
 DHT_BOOTSTRAP_NODES = ",".join(
@@ -55,10 +62,11 @@ def _create_session(active_downloads: int = 3) -> lt.session:
         "connections_limit": 200,
         "connection_speed": 50,
         "max_pex_peers": 50,
-        "num_want": 100,
         "unchoke_slots_limit": 20,
         "request_timeout": 20,
-        "peer_timeout": 20,
+        # Ask every tracker for peers, not just the first one that answers
+        "announce_to_all_trackers": True,
+        "announce_to_all_tiers": True,
         "stop_tracker_timeout": 1,
         "auto_scrape_interval": 1200,
         "auto_scrape_min_interval": 300,
@@ -78,6 +86,11 @@ class TorrentService:
         self._lock = threading.RLock()
         self._session = _create_session(active_downloads)
         self._entries: dict[str, TorrentEntry] = {}
+
+    @property
+    def session(self) -> lt.session:
+        """The shared libtorrent session (also used for streaming)."""
+        return self._session
 
     def add_magnet(self, magnet: str, save_path: str) -> str:
         os.makedirs(save_path, exist_ok=True)

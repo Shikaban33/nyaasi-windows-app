@@ -1,0 +1,814 @@
+"""The player view: play a torrent's video while it downloads.
+
+Shown as a page inside the main window; the video can go fullscreen.
+Keyboard shortcuts follow VLC (see PlayerView._create_shortcuts).
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import tempfile
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import QLocale, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import (
+    QHideEvent,
+    QKeySequence,
+    QMouseEvent,
+    QShortcut,
+    QShowEvent,
+)
+from PySide6.QtMultimedia import (
+    QAudioOutput,
+    QMediaMetaData,
+    QMediaPlayer,
+    QVideoFrame,
+    QVideoSink,
+)
+from PySide6.QtMultimediaWidgets import QVideoWidget
+from PySide6.QtWidgets import (
+    QComboBox,
+    QHBoxLayout,
+    QLabel,
+    QMessageBox,
+    QPushButton,
+    QSizePolicy,
+    QSlider,
+    QStackedWidget,
+    QStyle,
+    QVBoxLayout,
+    QWidget,
+)
+
+from nyaatorrent.backend.library import is_finished
+from nyaatorrent.gui.settings import (
+    AUDIO_FILE_DEFAULT,
+    SUBTITLES_FIRST,
+    SUBTITLES_OFF,
+)
+from nyaatorrent.gui.styles import set_role
+from nyaatorrent.gui.utils import format_time
+from nyaatorrent.gui.widgets import ElidingLabel
+from nyaatorrent.streaming.engine import StreamSession, VideoFile
+from nyaatorrent.streaming.external import find_external_players, open_in_player
+from nyaatorrent.streaming.overlay import AutoHideBar, OsdLabel
+from nyaatorrent.streaming.server import StreamServer
+
+# Streamed data is temporary: it is deleted when the window closes.
+STREAM_CACHE_DIR = Path(tempfile.gettempdir()) / "NyaaTorrent" / "streams"
+METADATA_TIMEOUT = 120  # seconds to wait for torrent info before giving up
+RECONNECT_DELAY_MS = 3000  # wait for more data before reconnecting the player
+MAX_RECONNECTS = 10  # consecutive attempts before showing the error
+SEEK_STEP_MS = 10_000  # Left/Right
+SEEK_SMALL_MS = 3_000  # Shift+Left/Right
+SEEK_LARGE_MS = 60_000  # Ctrl+Left/Right
+VOLUME_STEP = 5  # Up/Down, in percent
+SAVE_PROGRESS_EVERY = 10  # status polls (500 ms each) between progress saves
+
+# on_progress(episode_path, episode_name, position_ms, duration_ms)
+ProgressCallback = Callable[[str, str, int, int], None]
+
+LOADING_PAGE, PLAYER_PAGE = range(2)
+
+BUFFERING_STATES = {
+    QMediaPlayer.MediaStatus.LoadingMedia,
+    QMediaPlayer.MediaStatus.BufferingMedia,
+    QMediaPlayer.MediaStatus.StalledMedia,
+}
+
+
+def _track_label(meta: QMediaMetaData, index: int) -> str:
+    parts = []
+    language = meta.value(QMediaMetaData.Key.Language)
+    if isinstance(language, QLocale.Language) and language not in (
+        QLocale.Language.AnyLanguage,
+        QLocale.Language.C,
+    ):
+        parts.append(QLocale.languageToString(language))
+    title = meta.stringValue(QMediaMetaData.Key.Title)
+    if title:
+        parts.append(title)
+    return " - ".join(parts) or f"Track {index + 1}"
+
+
+# Subtitle tracks that only cover signs/songs; full subtitles are preferred
+_PARTIAL_SUBS_RE = re.compile(r"sign|song|forced", re.IGNORECASE)
+
+
+def _matches_language(meta: QMediaMetaData, language: str) -> bool:
+    """True if the track's language tag, or failing that its title, matches."""
+    tag = meta.value(QMediaMetaData.Key.Language)
+    if isinstance(tag, QLocale.Language) and QLocale.languageToString(tag) == language:
+        return True
+    return language.lower() in meta.stringValue(QMediaMetaData.Key.Title).lower()
+
+
+def _find_track(
+    tracks: list[QMediaMetaData], language: str | None, prefer_full: bool = False
+) -> int | None:
+    """Index of the first track in `language` (any language if None).
+
+    With prefer_full, tracks titled like "Signs & Songs" lose to full ones.
+    """
+    matches = [
+        i
+        for i, meta in enumerate(tracks)
+        if language is None or _matches_language(meta, language)
+    ]
+    if prefer_full:
+        full = [
+            i
+            for i in matches
+            if not _PARTIAL_SUBS_RE.search(
+                tracks[i].stringValue(QMediaMetaData.Key.Title)
+            )
+        ]
+        matches = full or matches
+    return matches[0] if matches else None
+
+
+# ASS/SSA subtitles: {...} override blocks ({\\i1}, {\\pos(..)}, {\\p1} drawings)
+_ASS_BLOCK_RE = re.compile(r"(\{[^}]*\})")
+_ASS_DRAWING_RE = re.compile(r"\\p([0-9]+)")
+
+
+def clean_subtitle_text(text: str) -> str:
+    """Plain text from an ASS/SSA subtitle line.
+
+    Qt's FFmpeg backend has no ASS renderer and shows the styling tags
+    literally ({\\i1}...{\\i0}); strip them, drop vector drawings and
+    turn the ASS line breaks into real ones.
+    """
+    if "{" not in text and "\\" not in text:
+        return text
+    parts = []
+    drawing = False
+    for chunk in _ASS_BLOCK_RE.split(text):
+        if chunk.startswith("{") and chunk.endswith("}"):
+            levels = _ASS_DRAWING_RE.findall(chunk)
+            if levels:
+                drawing = int(levels[-1]) > 0
+        elif not drawing:
+            parts.append(chunk)
+    plain = "".join(parts)
+    plain = plain.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ")
+    lines = (line.strip() for line in plain.split("\n"))
+    return "\n".join(line for line in lines if line)
+
+
+class _VideoWidget(QVideoWidget):
+    """Video output that cleans subtitle text before Qt draws it.
+
+    The player renders into `input_sink`; frames are passed on to the
+    widget's own sink, which stamps the cleaned subtitle text on them.
+    """
+
+    # A click toggles play/pause at once; a double click toggles it back
+    # (so the state is unchanged) and switches fullscreen, like VLC.
+    clicked = Signal()
+    double_clicked = Signal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        # The release that ends a double click must not count as a click
+        self._ignore_next_release = False
+        self.input_sink = QVideoSink(self)
+        self.input_sink.videoFrameChanged.connect(self._show_frame)
+        self.input_sink.subtitleTextChanged.connect(self._show_subtitle)
+
+    def _show_frame(self, frame: QVideoFrame) -> None:
+        self.videoSink().setVideoFrame(frame)
+
+    def _show_subtitle(self, text: str) -> None:
+        self.videoSink().setSubtitleText(clean_subtitle_text(text))
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            if self._ignore_next_release:
+                self._ignore_next_release = False
+            else:
+                self.clicked.emit()
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()  # undo the first click's play/pause
+            self._ignore_next_release = True
+            self.double_clicked.emit()
+
+
+class PlayerView(QWidget):
+    """Streams one torrent. Call stop() before discarding it."""
+
+    stopped = Signal()  # emitted after the user pressed Stop and it stopped
+    fullscreen_changed = Signal(bool)  # the main window hides its chrome
+
+    def __init__(
+        self,
+        stream: StreamSession,
+        server: StreamServer,
+        title: str,
+        resume: dict[str, Any] | None = None,
+        on_progress: ProgressCallback | None = None,
+        settings: dict[str, Any] | None = None,
+        keep_files: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        """`resume` is the saved progress for this torrent (Library.last_watched);
+        `on_progress` is called regularly to save where the user is;
+        `settings` holds the preferred audio/subtitle languages."""
+        super().__init__(parent)
+        self._settings = settings if settings is not None else {}
+        self._keep_files = keep_files  # leave streamed data in the cache on Stop
+        # Track picked for the current episode (by preference or by the user);
+        # kept when the player reconnects. Subtitle -1 means off.
+        self._chosen_audio: int | None = None
+        self._chosen_subtitle: int | None = None
+        self._resume = resume
+        self._on_progress = on_progress
+        self._polls_since_save = 0
+
+        self.stream = stream
+        self._server = server
+        self._url: str | None = None
+        self._external_players = find_external_players()
+        self._external_process: subprocess.Popen | None = None
+        self._metadata_deadline = time.monotonic() + METADATA_TIMEOUT
+        self._playback_error: str | None = None
+        self._waiting_for_prebuffer = False
+        self._resume_position: int | None = None  # seek here once media loads
+        self._reconnects = 0
+        self._generation = 0  # bumped per episode start; stale timers check it
+        self._fullscreen = False
+        self._start_position = 0  # ms; where the current episode starts
+
+        self.player = QMediaPlayer(self)
+        self.audio = QAudioOutput(self)
+        self.player.setAudioOutput(self.audio)
+
+        self.pages = QStackedWidget()
+        self.pages.addWidget(self._build_loading_page())
+        self.pages.addWidget(self._build_player_page())
+
+        self.header_widget = QWidget()
+        header = QHBoxLayout(self.header_widget)
+        header.setContentsMargins(0, 0, 0, 0)
+        self.title_label = ElidingLabel(title)
+        self.title_label.setObjectName("sectionTitle")
+        header.addWidget(self.title_label, stretch=1)
+        # Batch torrents: switch episodes here (hidden for single videos)
+        self.episode_box = QComboBox()
+        self.episode_box.setMinimumWidth(260)
+        self.episode_box.setToolTip("Episode")
+        self.episode_box.currentIndexChanged.connect(self._on_episode_selected)
+        self.episode_box.hide()
+        header.addWidget(self.episode_box)
+        stop_btn = QPushButton("■ Stop")
+        stop_btn.setToolTip(
+            "Stop watching (the episode stays in the stream cache)"
+            if keep_files
+            else "Stop watching and delete the streamed data"
+        )
+        stop_btn.clicked.connect(self._on_stop_clicked)
+        header.addWidget(stop_btn)
+
+        self.status_label = QLabel("Connecting to peers...")
+        set_role(self.status_label, "muted")
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.header_widget)
+        layout.addWidget(self.pages, stretch=1)
+        layout.addWidget(self.status_label)
+
+        self._osd = OsdLabel(self)
+        self._fullscreen_bar = AutoHideBar(self)
+        self._shortcuts = self._create_shortcuts()
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(500)
+        self._timer.timeout.connect(self._poll)
+        self._timer.start()
+
+    # ── Layout ────────────────────────────────────────────────────────────────
+
+    def _build_loading_page(self) -> QWidget:
+        self.loading_label = QLabel("Fetching torrent info...")
+        self.loading_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.loading_label.setWordWrap(True)
+        return self.loading_label
+
+    def _build_player_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self._player_page_layout = layout
+
+        self.video = _VideoWidget()
+        self.video.setStyleSheet("background: black;")
+        self.video.clicked.connect(self._toggle_play)
+        self.video.double_clicked.connect(self._toggle_fullscreen)
+        self.player.setVideoSink(self.video.input_sink)
+        layout.addWidget(self.video, stretch=1)
+
+        # The controls live in their own widget so fullscreen can move them
+        # into the floating auto-hide bar and back.
+        self.controls_bar = QWidget()
+        controls = QHBoxLayout(self.controls_bar)
+        controls.setContentsMargins(0, 0, 0, 0)
+        self.play_btn = self._icon_button(QStyle.StandardPixmap.SP_MediaPlay)
+        self.play_btn.setToolTip("Play/pause (Space)")
+        self.play_btn.clicked.connect(self._toggle_play)
+        controls.addWidget(self.play_btn)
+
+        self.position_slider = QSlider(Qt.Orientation.Horizontal)
+        self.position_slider.setMinimumWidth(200)
+        self.position_slider.sliderReleased.connect(
+            lambda: self.player.setPosition(self.position_slider.value())
+        )
+        self.position_slider.sliderMoved.connect(self._show_time)
+        controls.addWidget(self.position_slider, stretch=1)
+
+        self.time_label = QLabel("0:00 / 0:00")
+        controls.addWidget(self.time_label)
+
+        self.volume_slider = QSlider(Qt.Orientation.Horizontal)
+        self.volume_slider.setToolTip("Volume")
+        self.volume_slider.setRange(0, 100)
+        self.volume_slider.setValue(80)
+        self.volume_slider.setFixedWidth(90)
+        self.volume_slider.valueChanged.connect(lambda v: self.audio.setVolume(v / 100))
+        self.audio.setVolume(0.8)
+        controls.addWidget(self.volume_slider)
+
+        # Track pickers stay hidden until the video reports its tracks
+        self.audio_box = QComboBox()
+        self.audio_box.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.audio_box.currentIndexChanged.connect(self._on_audio_chosen)
+        self.audio_box.hide()
+        controls.addWidget(self.audio_box)
+
+        self.subtitle_box = QComboBox()
+        self.subtitle_box.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToContents
+        )
+        self.subtitle_box.hide()
+        if not self._external_players:
+            self.subtitle_box.setToolTip(
+                "The built-in player shows subtitles as plain text.\n"
+                "Install VLC or mpv for fully styled subtitles."
+            )
+        # Item 0 is "off" (track -1), item n is track n-1
+        self.subtitle_box.currentIndexChanged.connect(self._on_subtitle_chosen)
+        controls.addWidget(self.subtitle_box)
+
+        self.fullscreen_btn = self._icon_button(
+            QStyle.StandardPixmap.SP_TitleBarMaxButton
+        )
+        self.fullscreen_btn.setToolTip("Fullscreen (F or double-click; Esc to exit)")
+        self.fullscreen_btn.clicked.connect(self._toggle_fullscreen)
+        controls.addWidget(self.fullscreen_btn)
+
+        for name, executable in self._external_players.items():
+            btn = QPushButton(f"Open in {name}")
+            btn.setToolTip(f"Better subtitle support. Uses {executable}")
+            btn.clicked.connect(
+                lambda _checked=False, exe=executable: self._open_external(exe)
+            )
+            controls.addWidget(btn)
+        layout.addWidget(self.controls_bar)
+
+        self.player.durationChanged.connect(self.position_slider.setMaximum)
+        self.player.durationChanged.connect(self._on_duration_known)
+        self.player.positionChanged.connect(self._on_position_changed)
+        self.player.playbackStateChanged.connect(self._on_playback_state_changed)
+        self.player.tracksChanged.connect(self._fill_tracks)
+        self.player.errorOccurred.connect(self._on_player_error)
+        self.player.mediaStatusChanged.connect(self._on_media_status_changed)
+        return page
+
+    def _create_shortcuts(self) -> list[QShortcut]:
+        """VLC-style keys. Window shortcuts also work while the fullscreen bar
+        (a tool window of the main window) is active, so they aren't repeated
+        on the bar; doing so would make every key ambiguous."""
+        bindings = {
+            "Space": self._toggle_play,
+            "F": self._toggle_fullscreen,
+            "F11": self._toggle_fullscreen,
+            "Escape": lambda: self._set_fullscreen(False),
+            "Right": lambda: self._seek_by(SEEK_STEP_MS),
+            "Left": lambda: self._seek_by(-SEEK_STEP_MS),
+            "Shift+Right": lambda: self._seek_by(SEEK_SMALL_MS),
+            "Shift+Left": lambda: self._seek_by(-SEEK_SMALL_MS),
+            "Ctrl+Right": lambda: self._seek_by(SEEK_LARGE_MS),
+            "Ctrl+Left": lambda: self._seek_by(-SEEK_LARGE_MS),
+            "Up": lambda: self._change_volume(VOLUME_STEP),
+            "Down": lambda: self._change_volume(-VOLUME_STEP),
+            "M": self._toggle_mute,
+        }
+        shortcuts = []
+        for key, action in bindings.items():
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+            shortcut.activated.connect(action)
+            shortcut.setEnabled(False)  # enabled while the player is shown
+            shortcuts.append(shortcut)
+        return shortcuts
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        for shortcut in self._shortcuts:
+            shortcut.setEnabled(True)
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        super().hideEvent(event)
+        # Other pages need the arrow keys and Space for themselves
+        for shortcut in self._shortcuts:
+            shortcut.setEnabled(False)
+
+    def _icon_button(self, icon: QStyle.StandardPixmap) -> QPushButton:
+        btn = QPushButton()
+        btn.setIcon(self.style().standardIcon(icon))
+        btn.setFixedWidth(44)
+        btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        return btn
+
+    # ── Stream lifecycle ──────────────────────────────────────────────────────
+
+    def _poll(self) -> None:
+        if self.stream.closed:
+            return
+        page = self.pages.currentIndex()
+        if page == LOADING_PAGE:
+            self._wait_for_metadata()
+        elif page == PLAYER_PAGE:
+            if self._waiting_for_prebuffer:
+                self._check_prebuffer()
+            self._update_status()
+            self._polls_since_save += 1
+            if self._polls_since_save >= SAVE_PROGRESS_EVERY:
+                self._save_progress()
+
+    def _wait_for_metadata(self) -> None:
+        if not self.stream.has_metadata():
+            if time.monotonic() > self._metadata_deadline:
+                self._fail("Couldn't get torrent info: no peers found.")
+            return
+
+        videos = self.stream.video_files()
+        if not videos:
+            self._fail("This torrent doesn't contain any video files.")
+            return
+        index, position, duration = self._resume_point(videos)
+        self.episode_box.blockSignals(True)
+        for video in videos:
+            self.episode_box.addItem(
+                f"{video.name}  ({video.size / 1024**2:.0f} MB)", video
+            )
+            self.episode_box.setItemData(
+                self.episode_box.count() - 1, video.path, Qt.ItemDataRole.ToolTipRole
+            )
+        self.episode_box.setCurrentIndex(index)
+        self.episode_box.blockSignals(False)
+        self.episode_box.setVisible(len(videos) > 1)
+        self._start(videos[index], position, duration)
+
+    def _resume_point(self, videos: list[VideoFile]) -> tuple[int, int, int]:
+        """(episode index, position ms, duration ms) to start at."""
+        saved = self._resume
+        paths = [v.path for v in videos]
+        if not saved or saved["episode"] not in paths:
+            return 0, 0, 0  # first time: first episode from the start
+        index = paths.index(saved["episode"])
+        if not is_finished(saved):
+            return index, saved["position"], saved["duration"]
+        # Finished that episode last time: continue with the next one
+        return min(index + 1, len(videos) - 1), 0, 0
+
+    def _on_episode_selected(self, index: int) -> None:
+        video = self.episode_box.itemData(index)
+        if video is not None and video != self.stream.file:
+            self._start(video)
+
+    def _start(self, video: VideoFile, position: int = 0, duration: int = 0) -> None:
+        """Start (or switch to) streaming `video`, optionally at `position` ms."""
+        self._save_progress()  # remember where we were in the previous episode
+        self._generation += 1
+        self._chosen_audio = self._chosen_subtitle = None  # new episode
+        self.player.stop()
+        self.player.setSource(QUrl())
+        self._server.unregister(self.stream)  # old URL stops working
+        self._start_position = position
+        self.stream.select(video, position / duration if duration else 0.0)
+        self._url = self._server.register(self.stream)
+        self.title_label.setText(video.name)
+        self.pages.setCurrentIndex(PLAYER_PAGE)
+        self.position_slider.setValue(0)
+        self._reconnects = 0
+        self._playback_error = None
+        # The player gives up (FFmpeg timeout) if the first bytes take too long,
+        # so only hand it the stream once the start and end are downloaded.
+        self._waiting_for_prebuffer = True
+        self._check_prebuffer()
+
+    def _check_prebuffer(self) -> None:
+        if self.stream.prebuffer_status()[2]:
+            self._waiting_for_prebuffer = False
+            self._load_media(self._start_position)
+
+    def _load_media(self, position: int = 0) -> None:
+        self._playback_error = None
+        self._resume_position = position or None
+        self.player.setSource(QUrl())  # force a fresh connection
+        self.player.setSource(QUrl(self._url))
+        self.player.play()
+
+    def _on_media_status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
+        loaded = (
+            QMediaPlayer.MediaStatus.LoadedMedia,
+            QMediaPlayer.MediaStatus.BufferedMedia,
+        )
+        if status in loaded and self._resume_position is not None:
+            self.player.setPosition(self._resume_position)
+            self._osd.show_message(
+                f"Resumed at {format_time(self._resume_position)}", self.video
+            )
+            self._resume_position = None
+        elif status == QMediaPlayer.MediaStatus.EndOfMedia:
+            self._save_progress(finished=True)
+
+    def _save_progress(self, finished: bool = False) -> None:
+        """Report the current episode and position (see Library.save_progress)."""
+        self._polls_since_save = 0
+        video = self.stream.file
+        duration = self.player.duration()
+        if not (self._on_progress and video and self._has_media() and duration > 0):
+            return
+        if self._resume_position is not None:
+            return  # still seeking to the resume point: position isn't real yet
+        position = duration if finished else self.player.position()
+        if position > 0:
+            self._on_progress(video.path, video.name, position, duration)
+
+    def _fail(self, message: str) -> None:
+        self._timer.stop()
+        self.loading_label.setText(message)
+        self.pages.setCurrentIndex(LOADING_PAGE)
+        self.status_label.setText("")
+
+    def _on_duration_known(self, duration: int) -> None:
+        set_duration = getattr(self.stream, "set_duration", None)  # not local files
+        if set_duration is not None:
+            set_duration(duration)
+
+    def cache_entry(self) -> str | None:
+        """The stream's top-level name in the cache folder (None for downloads)."""
+        if getattr(self.stream, "is_local", False) or self.stream.file is None:
+            return None
+        return Path(self.stream.file.path).parts[0]
+
+    def _update_status(self) -> None:
+        if getattr(self.stream, "is_local", False):
+            text = "Playing from your downloads"
+            if self._playback_error:
+                text = f"{self._playback_error} · {text}"
+            self.status_label.setText(text)
+            return
+        stats = self.stream.stats()
+        text = (
+            f"{stats['speed_mb']:.1f} MB/s · {stats['peers']} peers "
+            f"({stats['seeds']} seeds) · {stats['downloaded_pct']:.0f}% of file"
+        )
+        if self._waiting_for_prebuffer:
+            done, needed, _ready = self.stream.prebuffer_status()
+            text = (
+                f"Buffering before playback: {done / 1024**2:.1f} / "
+                f"{needed / 1024**2:.1f} MB · {text}"
+            )
+            if stats["speed_mb"] < 0.01:
+                text += " · waiting for peers to send data"
+        elif self._playback_error:
+            text = f"{self._playback_error} · {text}"
+        elif self.player.mediaStatus() in BUFFERING_STATES:
+            text = "Buffering... " + text
+        self.status_label.setText(text)
+
+    # ── Playback controls ─────────────────────────────────────────────────────
+
+    def _has_media(self) -> bool:
+        on_player = self.pages.currentIndex() == PLAYER_PAGE
+        return on_player and not self.player.source().isEmpty()
+
+    def _toggle_play(self) -> None:
+        if not self._has_media():
+            return
+        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.player.pause()
+            self._osd.show_message("Paused", self.video)
+        else:
+            self.player.play()
+            self._osd.show_message("Playing", self.video)
+
+    def _seek_by(self, delta_ms: int) -> None:
+        duration = self.player.duration()
+        if not self._has_media() or duration <= 0:
+            return
+        target = min(max(0, self.player.position() + delta_ms), duration)
+        self.player.setPosition(target)
+        sign = "+" if delta_ms > 0 else "-"
+        self._osd.show_message(
+            f"{sign}{abs(delta_ms) // 1000}s   "
+            f"{format_time(target)} / {format_time(duration)}",
+            self.video,
+        )
+
+    def _change_volume(self, delta: int) -> None:
+        self.volume_slider.setValue(self.volume_slider.value() + delta)  # clamps
+        self.audio.setMuted(False)
+        self._osd.show_message(f"Volume {self.volume_slider.value()}%", self.video)
+
+    def _toggle_mute(self) -> None:
+        self.audio.setMuted(not self.audio.isMuted())
+        volume = f"Volume {self.volume_slider.value()}%"
+        text = "Muted" if self.audio.isMuted() else volume
+        self._osd.show_message(text, self.video)
+
+    def _on_playback_state_changed(self, state: QMediaPlayer.PlaybackState) -> None:
+        playing = state == QMediaPlayer.PlaybackState.PlayingState
+        icon = (
+            QStyle.StandardPixmap.SP_MediaPause
+            if playing
+            else QStyle.StandardPixmap.SP_MediaPlay
+        )
+        self.play_btn.setIcon(self.style().standardIcon(icon))
+
+    def _on_position_changed(self, position: int) -> None:
+        if position > 0 and self._resume_position is None:
+            self._reconnects = 0  # playing fine again
+        if not self.position_slider.isSliderDown():
+            self.position_slider.setValue(position)
+            self._show_time(position)
+
+    def _show_time(self, position: int) -> None:
+        duration = format_time(self.player.duration())
+        self.time_label.setText(f"{format_time(position)} / {duration}")
+
+    def _fill_tracks(self) -> None:
+        audio_tracks = self.player.audioTracks()
+        if self._chosen_audio is None or self._chosen_audio >= len(audio_tracks):
+            self._chosen_audio = self._preferred_audio(audio_tracks)
+        self.audio_box.blockSignals(True)
+        self.audio_box.clear()
+        for i, meta in enumerate(audio_tracks):
+            self.audio_box.addItem(f"Audio: {_track_label(meta, i)}")
+        self.audio_box.setCurrentIndex(self._chosen_audio)
+        self.audio_box.blockSignals(False)
+        self.audio_box.setVisible(len(audio_tracks) > 1)
+        if audio_tracks:
+            self.player.setActiveAudioTrack(self._chosen_audio)
+
+        subtitle_tracks = self.player.subtitleTracks()
+        if self._chosen_subtitle is None or self._chosen_subtitle >= len(
+            subtitle_tracks
+        ):
+            self._chosen_subtitle = self._preferred_subtitle(subtitle_tracks)
+        self.subtitle_box.blockSignals(True)
+        self.subtitle_box.clear()
+        self.subtitle_box.addItem("Subtitles: off")
+        for i, meta in enumerate(subtitle_tracks):
+            self.subtitle_box.addItem(f"Subs: {_track_label(meta, i)}")
+        self.subtitle_box.setCurrentIndex(self._chosen_subtitle + 1)
+        self.subtitle_box.blockSignals(False)
+        self.subtitle_box.setVisible(bool(subtitle_tracks))
+        self.player.setActiveSubtitleTrack(self._chosen_subtitle)
+
+    def apply_track_preferences(self) -> None:
+        """Re-pick audio/subtitles after the language settings changed."""
+        self._chosen_audio = self._chosen_subtitle = None
+        if self._has_media():
+            self._fill_tracks()
+
+    def _preferred_audio(self, tracks: list[QMediaMetaData]) -> int:
+        language = self._settings.get("audio_language", AUDIO_FILE_DEFAULT)
+        if language != AUDIO_FILE_DEFAULT:
+            index = _find_track(tracks, language)
+            if index is not None:
+                return index
+        return max(0, self.player.activeAudioTrack())
+
+    def _preferred_subtitle(self, tracks: list[QMediaMetaData]) -> int:
+        language = self._settings.get("subtitle_language", SUBTITLES_FIRST)
+        if not tracks or language == SUBTITLES_OFF:
+            return -1
+        if language != SUBTITLES_FIRST:
+            index = _find_track(tracks, language, prefer_full=True)
+            if index is not None:
+                return index
+        # No preference (or no match): first full subtitle track
+        index = _find_track(tracks, None, prefer_full=True)
+        return index if index is not None else 0
+
+    def _on_audio_chosen(self, index: int) -> None:
+        self._chosen_audio = index
+        self.player.setActiveAudioTrack(index)
+
+    def _on_subtitle_chosen(self, index: int) -> None:
+        self._chosen_subtitle = index - 1  # item 0 is "off"
+        self.player.setActiveSubtitleTrack(index - 1)
+
+    def _on_player_error(self, _error: QMediaPlayer.Error, message: str) -> None:
+        fully_downloaded = self.stream.stats()["downloaded_pct"] >= 100
+        if (
+            self._reconnects < MAX_RECONNECTS
+            and not self.stream.closed
+            and not fully_downloaded  # then waiting can't help: a real error
+        ):
+            # Usually a timeout while the needed part is still downloading
+            # (e.g. after a seek): give it time, then reconnect where we were.
+            self._reconnects += 1
+            position = self._resume_position or self.player.position()
+            self._playback_error = "Waiting for data, reconnecting..."
+            self._update_status()
+            generation = self._generation
+            QTimer.singleShot(
+                RECONNECT_DELAY_MS, lambda: self._reconnect(position, generation)
+            )
+            return
+        hint = " Try 'Open in VLC/mpv'." if self._external_players else ""
+        self._playback_error = f"Playback error: {message}.{hint}"
+        self._update_status()
+
+    def _reconnect(self, position: int, generation: int) -> None:
+        # Skip if stopped, or if the user switched episode in the meantime
+        if not self.stream.closed and generation == self._generation:
+            self._load_media(position)
+
+    def _toggle_fullscreen(self) -> None:
+        self._set_fullscreen(not self._fullscreen)
+
+    def _set_fullscreen(self, on: bool) -> None:
+        if on == self._fullscreen or (on and self.pages.currentIndex() != PLAYER_PAGE):
+            return
+        self._fullscreen = on
+        self.fullscreen_changed.emit(on)  # main window goes (or leaves) fullscreen
+        self.header_widget.setVisible(not on)
+        self.status_label.setVisible(not on)
+        icon = (
+            QStyle.StandardPixmap.SP_TitleBarNormalButton
+            if on
+            else QStyle.StandardPixmap.SP_TitleBarMaxButton
+        )
+        self.fullscreen_btn.setIcon(self.style().standardIcon(icon))
+        if on:
+            self._player_page_layout.removeWidget(self.controls_bar)
+            self._fullscreen_bar.start(
+                self.controls_bar,
+                self.window().screen().geometry(),
+                cursor_widgets=[self.window(), self.video],
+            )
+        else:
+            self._fullscreen_bar.stop()
+            self._player_page_layout.addWidget(self.controls_bar)
+            self.controls_bar.show()
+
+    def _open_external(self, executable: str) -> None:
+        if not self._url:
+            return
+        self.player.pause()
+        try:
+            self._external_process = open_in_player(executable, self._url)
+        except OSError as exc:
+            QMessageBox.warning(self, "Error", f"Couldn't start the player:\n{exc}")
+
+    # ── Shutdown ──────────────────────────────────────────────────────────────
+
+    def _on_stop_clicked(self) -> None:
+        if self.stop():
+            self.stopped.emit()
+
+    def stop(self) -> bool:
+        """Stop playback and streaming. Returns False if the user cancelled."""
+        if self.stream.closed:
+            return True
+        if self._external_process and self._external_process.poll() is None:
+            reply = QMessageBox.question(
+                self,
+                "Stop streaming?",
+                "An external player is still playing this video. "
+                "Stopping ends its stream too. Stop anyway?",
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return False
+        self._save_progress()
+        self._timer.stop()
+        self._set_fullscreen(False)
+        self._osd.hide()
+        self.player.stop()
+        self.player.setSource(QUrl())
+        self._server.unregister(self.stream)
+        self.stream.close(delete_files=not self._keep_files)
+        return True

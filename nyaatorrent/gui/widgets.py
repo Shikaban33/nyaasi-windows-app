@@ -4,9 +4,29 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QFont, QResizeEvent
+import shiboken6
+from PySide6.QtCore import (
+    QCoreApplication,
+    QEasingCurve,
+    QEvent,
+    QSize,
+    Qt,
+    QTimer,
+    QVariantAnimation,
+    Signal,
+)
+from PySide6.QtGui import (
+    QColor,
+    QIcon,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QResizeEvent,
+)
 from PySide6.QtWidgets import (
+    QAbstractScrollArea,
     QCheckBox,
     QFrame,
     QHBoxLayout,
@@ -19,9 +39,8 @@ from PySide6.QtWidgets import (
 )
 
 from nyaatorrent.backend.models import SearchResult
-from nyaatorrent.gui.styles import COLORS, FONT_FAMILY, row_style, themed
-
-TRANSPARENT = "background: transparent;"
+from nyaatorrent.gui.anime_details import AnimeDetailsPanel
+from nyaatorrent.gui.styles import badge_style, palette, set_role
 
 
 class ElidingLabel(QLabel):
@@ -54,70 +73,386 @@ class ElidingLabel(QLabel):
         super().setText(elided)
 
 
-def badge(text: str, color: str) -> QLabel:
-    """A small colored pill, used for size/seeders/leechers."""
+def badge(text: str) -> QLabel:
+    """A small tinted pill, used for size/seeders/leechers (see badge_style)."""
     label = QLabel(text)
-    label.setStyleSheet(
-        f"background-color: {color}; color: white; border-radius: 6px;"
-        " padding: 2px 8px; font-size: 12px;"
-    )
     label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
     return label
 
 
-def _title_label(text: str, size: int) -> ElidingLabel:
+def _title_label(text: str, selectable: bool = True) -> ElidingLabel:
     label = ElidingLabel(text)
-    label.setFont(QFont(FONT_FAMILY, size, QFont.Weight.Bold))
-    label.setStyleSheet(TRANSPARENT)
-    label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    label.setObjectName("cardTitle")
+    label.setToolTip(text)
+    if selectable:
+        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
     return label
 
 
+def _pill_button(text: str, variant: str = "") -> QPushButton:
+    """A card action button; variant is "primary" or "" (glass)."""
+    btn = QPushButton(text)
+    btn.setObjectName(variant)
+    btn.setFixedSize(108, 32)
+    btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    return btn
+
+
+HEART_ICON_SIZE = 16
+
+
+def heart_icon(color: str, filled: bool, size: int = HEART_ICON_SIZE) -> QIcon:
+    """A heart drawn as a vector, so it looks the same with every font."""
+    scale = 3  # draw large so it stays sharp on high-DPI screens
+    pixmap = QPixmap(size * scale, size * scale)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    s = size * scale / 100
+    path = QPainterPath()
+    path.moveTo(50 * s, 88 * s)
+    path.cubicTo(12 * s, 62 * s, 2 * s, 42 * s, 10 * s, 26 * s)
+    path.cubicTo(20 * s, 6 * s, 44 * s, 6 * s, 50 * s, 26 * s)
+    path.cubicTo(56 * s, 6 * s, 80 * s, 6 * s, 90 * s, 26 * s)
+    path.cubicTo(98 * s, 42 * s, 88 * s, 62 * s, 50 * s, 88 * s)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor(color), 9 * s)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(QColor(color) if filled else Qt.BrushStyle.NoBrush)
+    painter.drawPath(path)
+    painter.end()
+    pixmap.setDevicePixelRatio(scale)
+    return QIcon(pixmap)
+
+
+def _rgba(color: QColor, alpha: int) -> str:
+    c = QColor(color)
+    c.setAlpha(alpha)
+    return c.name(QColor.NameFormat.HexArgb)
+
+
+EXPAND_MS = 400  # card growing/shrinking
+DETAILS_GAP = 10  # space between the card's top part and its details
+EDGE_MARGIN = 12  # keep an expanding card this far from the list's edges
+LOOKUP_GRACE_MS = 800  # open anyway (showing "Looking up...") after this
+
+
+class _Reveal(QWidget):
+    """Shows its child through a window whose height animates, so the child
+    is revealed (clipped), never squashed. The child keeps its natural size.
+
+    The gap above the details is inside the window, so a folded card (height
+    0) is exactly as tall as a card that was never opened: no jump when the
+    animation starts or ends.
+    """
+
+    def __init__(self, child: QWidget) -> None:
+        super().__init__()
+        self.child = child
+        child.setParent(self)
+        self.setFixedHeight(0)
+
+    def _child_height(self) -> int:
+        w = self.width()
+        height = self.child.minimumSizeHint().height()
+        if self.child.hasHeightForWidth() and w > 0:
+            height = max(height, self.child.heightForWidth(w))
+        else:
+            height = max(height, self.child.sizeHint().height())
+        return height
+
+    def natural_height(self) -> int:
+        return DETAILS_GAP + self._child_height()
+
+    def place_child(self) -> None:
+        self.child.setGeometry(0, DETAILS_GAP, self.width(), self._child_height())
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        if event.size().width() != event.oldSize().width():
+            self.place_child()
+
+
+def _flush_layouts() -> None:
+    """Apply pending layout changes now, from the card up to the list, so the
+    card, the cards below it and the scroll range all move in the same frame
+    (by default each level catches up one event later: visible jitter)."""
+    for _ in range(4):
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
+
+
+def _scroll_area_of(widget: QWidget) -> QAbstractScrollArea | None:
+    area = widget.parentWidget()
+    while area is not None and not isinstance(area, QAbstractScrollArea):
+        area = area.parentWidget()
+    return area
+
+
+class _Anchor:
+    """The card the user clicked stays put on screen while cards grow and
+    shrink around it; the list scrolls along with the animation instead of
+    jumping (or gliding afterwards)."""
+
+    card: ResultCard | None = None
+    y = 0  # its top, in the list's viewport, when it was clicked
+
+    @classmethod
+    def take(cls, card: ResultCard) -> None:
+        area = _scroll_area_of(card)
+        cls.card = card if area is not None else None
+        if area is not None:
+            cls.y = card.mapTo(area.viewport(), card.rect().topLeft()).y()
+
+    @classmethod
+    def hold(cls) -> None:
+        card = cls.card
+        if card is None or not shiboken6.isValid(card) or not card.isVisible():
+            return
+        area = _scroll_area_of(card)
+        if area is None:
+            return
+        view = area.viewport().height()
+        top = card.mapTo(area.viewport(), card.rect().topLeft()).y()
+        wanted = cls.y
+        if card.is_expanded:
+            # Opening near the bottom: slide up just enough to show it all,
+            # but never push its top out of view
+            fits_at = max(EDGE_MARGIN, view - card.height() - EDGE_MARGIN)
+            wanted = min(cls.y, fits_at)
+        bar = area.verticalScrollBar()
+        bar.setValue(bar.value() + top - wanted)
+
+
 class ResultCard(QFrame):
-    """One search result with a Download button."""
+    """One torrent (search result or favorite) on a glass card.
+
+    With details=True, clicking the card expands it in place to show the
+    show's details from AniList; clicking its top row again folds it back.
+    """
+
+    expanded = Signal(object)  # this card, after it started expanding
 
     def __init__(
         self,
         result: SearchResult,
         dark: bool,
         on_download: Callable[[str, str], None],
+        on_watch: Callable[[SearchResult], None],
+        on_toggle_favorite: Callable[[ResultCard], None],
+        is_favorite: bool = False,
+        info: str = "",
+        details: bool = False,
     ) -> None:
         super().__init__()
+        self.result = result
+        self._details_enabled = details
+        self._panel: AnimeDetailsPanel | None = None
+        self._reveal: _Reveal | None = None
+        self._waiting_to_open = False
+        self._grace_timer = QTimer(self)
+        self._grace_timer.setSingleShot(True)
+        self._grace_timer.setInterval(LOOKUP_GRACE_MS)
+        self._grace_timer.timeout.connect(self._open)
+        self._is_expanded = False
+        self._height_anim: QVariantAnimation | None = None
+        if details:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.setToolTip("Click for anime details")
+        self.is_favorite = is_favorite
+        self._dark = dark
         self.setObjectName("card")
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.apply_theme(dark)
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 10, 14, 10)
-        layout.setSpacing(6)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(18, 14, 18, 14)
+        outer.setSpacing(0)  # the details bring their own gap (see _Reveal)
+        self._layout = outer
+        layout = QVBoxLayout()
+        layout.setSpacing(10)
+        outer.addLayout(layout)
 
         top = QHBoxLayout()
-        top.addWidget(_title_label(result.name, 13), stretch=1)
+        top.setSpacing(8)
+        # Not selectable when the card is clickable (labels would eat the click)
+        top.addWidget(_title_label(result.name, not details), stretch=1)
 
-        download_btn = QPushButton("Download")
-        download_btn.setFixedSize(100, 28)
-        download_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        download_btn.setStyleSheet(
-            f"QPushButton {{ background-color: {COLORS['secondary']}; color: white;"
-            " border-radius: 8px; }"
-            f"QPushButton:hover {{ background-color: {COLORS['s_hover']}; }}"
-        )
+        self.favorite_btn = QPushButton()
+        self.favorite_btn.setFixedSize(40, 32)
+        self.favorite_btn.setIconSize(QSize(HEART_ICON_SIZE, HEART_ICON_SIZE))
+        self.favorite_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.favorite_btn.clicked.connect(lambda: on_toggle_favorite(self))
+        top.addWidget(self.favorite_btn)
+
+        watch_btn = _pill_button("▶  Watch", "primary")
+        watch_btn.setToolTip("Stream it now, while it downloads")
+        watch_btn.clicked.connect(lambda: on_watch(result))
+        top.addWidget(watch_btn)
+
+        download_btn = _pill_button("Download")
         download_btn.clicked.connect(lambda: on_download(result.magnet, result.name))
         top.addWidget(download_btn)
         layout.addLayout(top)
 
         stats = QHBoxLayout()
         stats.setSpacing(6)
-        stats.addWidget(badge(result.size, COLORS["accent"]))
-        stats.addWidget(badge(f"S: {result.seeders}", COLORS["secondary"]))
-        stats.addWidget(badge(f"L: {result.leechers}", COLORS["warning"]))
+        # (label, palette color) pairs; restyled when the theme changes
+        self._badges = [
+            (badge(result.size), "primary"),
+            (badge(f"{result.seeders} seeders"), "ok"),
+            (badge(f"{result.leechers} leechers"), "warn"),
+        ]
+        for label, _color in self._badges:
+            stats.addWidget(label)
+        if info:  # e.g. "Last watched: Episode 05 at 12:34"
+            info_label = QLabel(info)
+            info_label.setObjectName("info")
+            stats.addSpacing(10)
+            stats.addWidget(info_label)
         stats.addStretch()
         layout.addLayout(stats)
 
+        self.apply_theme(dark)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        pos = event.position().toPoint()
+        # Only the card's own top part toggles; clicks in the details don't
+        in_header = self._reveal is None or pos.y() < self._reveal.y()
+        if (
+            self._details_enabled
+            and event.button() == Qt.MouseButton.LeftButton
+            and self.rect().contains(pos)
+            and in_header
+        ):
+            self.toggle_details()
+        super().mouseReleaseEvent(event)
+
+    # ── Expanding details ─────────────────────────────────────────────────────
+    #
+    # Clicking starts the AniList lookup and the card glows; it opens in one
+    # smooth motion once the details are in (usually a moment, instant when
+    # cached), or after LOOKUP_GRACE_MS showing "Looking up...".
+
+    @property
+    def is_expanded(self) -> bool:
+        return self._is_expanded
+
+    def toggle_details(self) -> None:
+        _Anchor.take(self)
+        if self._is_expanded or self._waiting_to_open:
+            self.collapse_details()
+        else:
+            self.expand_details()
+
+    def expand_details(self) -> None:
+        if self._is_expanded or self._waiting_to_open:
+            return
+        if self._panel is None:
+            self._panel = AnimeDetailsPanel(self.result.name, self._dark)
+            self._reveal = _Reveal(self._panel)
+            self._layout.addWidget(self._reveal)
+            self._panel.content_changed.connect(self._on_details_changed)
+        self._set_expanded_style(True)
+        self.expanded.emit(self)
+        if self._panel.is_ready:
+            self._open()
+        else:
+            self._waiting_to_open = True
+            self.setCursor(Qt.CursorShape.BusyCursor)
+            self._grace_timer.start()
+
+    def _open(self) -> None:
+        self._waiting_to_open = False
+        self._grace_timer.stop()
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._is_expanded = True
+        _Anchor.take(self)  # where it is now (the list may have scrolled)
+        _flush_layouts()
+        self._reveal.place_child()
+        self._animate_height(self._reveal.natural_height())
+
+    def collapse_details(self) -> None:
+        self._set_expanded_style(False)
+        if self._waiting_to_open:  # clicked again before it opened
+            self._waiting_to_open = False
+            self._grace_timer.stop()
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            return
+        if not self._is_expanded or self._reveal is None:
+            return
+        self._is_expanded = False
+        self._animate_height(0)
+
+    def _on_details_changed(self) -> None:
+        if self._waiting_to_open and self._panel.is_ready:
+            self._open()
+        elif self._is_expanded and self._reveal is not None:
+            # e.g. "Look up" with a corrected name: settle to the new size
+            self._reveal.place_child()
+            target = self._reveal.natural_height()
+            if abs(target - self._reveal.height()) > 2:
+                if _Anchor.card is self or not self._animating_any():
+                    _Anchor.take(self)
+                self._animate_height(target)
+
+    def _animate_height(self, target: int) -> None:
+        reveal = self._reveal
+        if self._height_anim is not None:
+            self._height_anim.stop()
+        anim = QVariantAnimation(self)
+        anim.setDuration(EXPAND_MS)
+        # Starts gently and settles gently: no sudden first step
+        anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        anim.setStartValue(reveal.height())
+        anim.setEndValue(target)
+
+        def step(value: int) -> None:
+            reveal.setFixedHeight(int(value))
+            _flush_layouts()
+            _Anchor.hold()
+
+        anim.valueChanged.connect(step)
+        self._height_anim = anim
+        anim.start()
+
+    def _animating_any(self) -> bool:
+        anim = _Anchor.card._height_anim if _Anchor.card is not None else None
+        try:
+            return anim is not None and anim.state() == anim.State.Running
+        except RuntimeError:  # that card is gone
+            return False
+
+    def _set_expanded_style(self, on: bool) -> None:
+        self.setProperty("expanded", on)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def set_favorite(self, on: bool) -> None:
+        self.is_favorite = on
+        p = palette(self._dark)
+        color = QColor(p["rose"] if on else p["faint"])
+        rose = QColor(p["rose"])
+        self.favorite_btn.setIcon(heart_icon(color.name(), filled=on))
+        self.favorite_btn.setToolTip(
+            "Remove from favorites" if on else "Add to favorites"
+        )
+        self.favorite_btn.setStyleSheet(
+            f"QPushButton {{ background-color: {_rgba(rose, 36 if on else 0)};"
+            f" border: 1px solid {_rgba(color, 120 if on else 80)};"
+            " border-radius: 12px; padding: 0; }"
+            f"QPushButton:hover {{ background-color: {_rgba(rose, 60)};"
+            f" border: 1px solid {_rgba(rose, 160)}; }}"
+        )
+
     def apply_theme(self, dark: bool) -> None:
-        self.setStyleSheet(row_style(dark))
+        self._dark = dark
+        p = palette(dark)
+        for label, color in self._badges:
+            label.setStyleSheet(badge_style(p[color]))
+        self.set_favorite(self.is_favorite)
+        if self._panel is not None:
+            self._panel.apply_theme(dark)
 
 
 class DownloadRow(QFrame):
@@ -127,98 +462,93 @@ class DownloadRow(QFrame):
     that already exist in the download folder (shown as complete).
     """
 
-    def __init__(self, name: str, dark: bool, in_progress: bool) -> None:
+    def __init__(self, name: str, in_progress: bool) -> None:
         super().__init__()
         # The file/folder name as it appears on disk (may be updated once the
         # torrent's metadata is known).
         self.real_name = name
+        self.setObjectName("card")
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setFixedHeight(68)
+        self.setFixedHeight(76)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(14, 8, 14, 8)
-        layout.setSpacing(10)
+        layout.setContentsMargins(18, 10, 18, 10)
+        layout.setSpacing(14)
 
         self.checkbox = QCheckBox()
-        self.checkbox.setStyleSheet(TRANSPARENT)
         layout.addWidget(self.checkbox)
 
-        self._icon = QLabel("FILE")
-        self._icon.setFixedSize(40, 40)
-        self._icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(self._icon)
+        icon = QLabel("FILE")
+        icon.setObjectName("fileIcon")
+        icon.setFixedSize(44, 44)
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(icon)
 
         info = QVBoxLayout()
         info.setSpacing(2)
-        info.addWidget(_title_label(name, 14))
+        info.addWidget(_title_label(name))
         self.status_label = QLabel()
         info.addWidget(self.status_label)
         layout.addLayout(info, stretch=1)
 
         progress_box = QVBoxLayout()
-        progress_box.setSpacing(2)
+        progress_box.setSpacing(4)
         progress_box.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 1000)
         self.progress_bar.setTextVisible(False)
-        self.progress_bar.setFixedSize(180, 8)
+        self.progress_bar.setFixedSize(180, 6)
         progress_box.addWidget(self.progress_bar)
 
         self.percent_label = QLabel()
-        self.percent_label.setStyleSheet(
-            f"color: {COLORS['muted_dark']}; font-size: 13px; {TRANSPARENT}"
-        )
+        set_role(self.percent_label, "muted")
         self.percent_label.setAlignment(Qt.AlignmentFlag.AlignRight)
         progress_box.addWidget(self.percent_label)
         layout.addLayout(progress_box)
 
+        # Shown once the item is complete and contains a video
+        self.watch_button = _pill_button("▶  Watch", "primary")
+        self.watch_button.setFixedWidth(96)
+        self.watch_button.setToolTip("Play it in the built-in player")
+        self.watch_button.hide()
+        layout.addWidget(self.watch_button)
+
         self.cancel_button: QPushButton | None = None
         if in_progress:
             self.cancel_button = QPushButton("Cancel")
-            self.cancel_button.setFixedSize(80, 32)
+            self.cancel_button.setObjectName("danger")
+            self.cancel_button.setFixedSize(84, 32)
             self.cancel_button.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.cancel_button.setStyleSheet(
-                f"QPushButton {{ background-color: {COLORS['danger']}; color: white;"
-                " border-radius: 6px; font-size: 11px; padding: 2px 8px; }"
-                f"QPushButton:hover {{ background-color: {COLORS['d_hover']}; }}"
-            )
             layout.addWidget(self.cancel_button)
-            self.set_status("Waiting...", COLORS["muted_dark"])
+            self.set_status("Waiting...", "muted")
             self.set_progress(0.0)
         else:
             self.mark_complete()
-
-        self.apply_theme(dark)
 
     @property
     def is_selected(self) -> bool:
         return self.checkbox.isChecked()
 
-    def set_status(self, text: str, color: str) -> None:
+    def set_watchable(self, on: bool) -> None:
+        self.watch_button.setVisible(on)
+
+    def set_status(self, text: str, role: str) -> None:
+        """`role` is one of info, ok, warn, error, muted (see styles)."""
         self.status_label.setText(text)
-        self.status_label.setStyleSheet(
-            f"color: {color}; font-size: 13px; {TRANSPARENT}"
-        )
+        set_role(self.status_label, role)
 
     def set_progress(self, percent: float, info: str = "") -> None:
         self.progress_bar.setValue(int(percent * 10))
         self.percent_label.setText(f"{percent:.1f}%")
         if info:
-            self.set_status(info, COLORS["primary"])
+            self.set_status(info, "info")
 
     def mark_complete(self) -> None:
         self.set_progress(100.0)
-        self.set_status("Complete", COLORS["secondary"])
+        self.set_status("Complete", "ok")
         if self.cancel_button:
             self.cancel_button.hide()
-
-    def apply_theme(self, dark: bool) -> None:
-        self.setStyleSheet(row_style(dark))
-        self._icon.setStyleSheet(
-            f"font-size: 12px; color: {COLORS['muted_dark']};"
-            f" background: {themed('icon_bg', dark)}; border-radius: 4px;"
-        )

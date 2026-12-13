@@ -49,3 +49,11 @@ def format_eta(seconds: float) -> str:
     if hours:
         return f"{hours}h {minutes}m"
     return f"{minutes}m {secs}s"
+
+
+def format_time(ms: int) -> str:
+    """Milliseconds as a player-style time: '4:05' or '1:02:03'."""
+    seconds = max(0, ms) // 1000
+    hours, rem = divmod(seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours}:{minutes:02}:{secs:02}" if hours else f"{minutes}:{secs:02}"

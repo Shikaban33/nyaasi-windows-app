@@ -13,6 +13,7 @@ A lightweight, cross-platform desktop client for browsing and downloading torren
 ## Features
 
 - **Search Nyaa.si** — Browse torrents by category and subcategory with real-time search.
+- **Watch While Downloading** — Press ▶ Watch on a result to stream it in the built-in player (fullscreen with F or a double-click). For batch torrents the first episode starts right away and an episode dropdown lets you switch. If [VLC](https://www.videolan.org/) or [mpv](https://mpv.io/) is installed, an "Open in VLC/mpv" button gives full styled-subtitle support.
 - **Download Management** — Active downloads with progress bars and cancel support.
 - **Existing Downloads** — Auto-detects files already in your download folder.
 - **Multi-Select Actions** — Select multiple downloads with checkboxes to move or delete in bulk.
@@ -88,6 +89,11 @@ nyaasi-windows-app/
 │   ├── __main__.py              # `python -m nyaatorrent`
 │   ├── app.py                   # Entry point (creates the Qt app and window)
 │   ├── assets/                  # App icon
+│   ├── streaming/               # "Watch while downloading"
+│   │   ├── engine.py            # Downloads the video in playback order
+│   │   ├── server.py            # Local HTTP server that feeds the player
+│   │   ├── player.py            # Built-in player page
+│   │   └── external.py          # Finds/launches VLC or mpv
 │   ├── backend/                 # Non-GUI logic
 │   │   ├── categories.py        # Nyaa.si categories and subcategories
 │   │   ├── models.py            # SearchResult data model
@@ -114,6 +120,8 @@ Settings and search history are stored as JSON files in your home directory:
 
 - `~/.nyaatorrent_settings.json` — Theme, download path, categories, etc.
 - `~/.nyaatorrent_search_history.json` — Last 20 search queries.
+
+Streamed videos are stored temporarily in your system temp folder (`%TEMP%\NyaaTorrent\streams`) and deleted when you press Stop or close the app.
 
 ## License
 

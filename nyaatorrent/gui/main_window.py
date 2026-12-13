@@ -6,14 +6,16 @@ import os
 import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, QStringListModel, Qt, QTimer
-from PySide6.QtGui import QCloseEvent, QFont, QIcon
+from PySide6.QtGui import QCloseEvent, QIcon
 from PySide6.QtWidgets import (
     QComboBox,
     QCompleter,
     QFileDialog,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -29,34 +31,58 @@ from PySide6.QtWidgets import (
 )
 
 from nyaatorrent.backend import categories
+from nyaatorrent.backend.library import Library, is_finished
 from nyaatorrent.backend.models import SearchResult
 from nyaatorrent.backend.torrent_service import TorrentService
+from nyaatorrent.gui.easter_egg import EasterEggController
+from nyaatorrent.gui.home_page import HomePage
 from nyaatorrent.gui.settings import (
+    AUDIO_LANGUAGE_OPTIONS,
+    BUFFER_SIZE_OPTIONS,
+    CACHE_SIZE_OPTIONS,
     CONCURRENT_DOWNLOAD_OPTIONS,
     DEFAULT_DOWNLOAD_DIR,
     LIMIT_OPTIONS,
+    READ_AHEAD_OPTIONS,
     SEARCH_HISTORY_LIMIT,
     SORT_OPTIONS,
+    SUBTITLE_LANGUAGE_OPTIONS,
+    buffer_bytes,
+    cache_limit_bytes,
     load_search_history,
     load_settings,
+    read_ahead_seconds,
     save_search_history,
     save_settings,
 )
 from nyaatorrent.gui.styles import (
-    COLORS,
-    FONT_FAMILY,
     SIDEBAR_W,
+    SkyBackground,
     get_stylesheet,
-    themed,
+    moon_icon,
+    moon_pixmap,
+    palette,
+    sun_icon,
 )
 from nyaatorrent.gui.task_manager import TaskManager
-from nyaatorrent.gui.utils import parse_size_mib, safe_int, truncate
+from nyaatorrent.gui.utils import format_time, parse_size_mib, safe_int, truncate
 from nyaatorrent.gui.widgets import DownloadRow, ResultCard
+from nyaatorrent.streaming.cache import cache_usage, mark_used, prune_cache
+from nyaatorrent.streaming.engine import StreamSession
+from nyaatorrent.streaming.local import LocalSource, has_videos
+from nyaatorrent.streaming.player import STREAM_CACHE_DIR, PlayerView
+from nyaatorrent.streaming.server import StreamServer
 
 ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
 
-SEARCH_PAGE = 0
-DOWNLOADS_PAGE = 1
+CONTENT_MARGINS = (34, 28, 34, 24)
+
+HOME_PAGE = 0
+SEARCH_PAGE = 1
+FAVORITES_PAGE = 2
+DOWNLOADS_PAGE = 3
+SETTINGS_PAGE = 4
+PLAYER_PAGE = 5
 
 SORT_KEYS: dict[str, Callable[[SearchResult], float]] = {
     "Size": lambda r: parse_size_mib(r.size),
@@ -88,6 +114,8 @@ class MainWindow(QMainWindow):
         self._dark = self.settings["theme"] == "dark"
         self.sort_ascending = bool(self.settings["sort_ascending"])
         self.search_history = load_search_history()
+        self.library = Library()  # favorites and last-watched episodes
+        self._favorite_cards: list[ResultCard] = []
 
         # Search state
         self._last_results: list[SearchResult] = []
@@ -104,6 +132,11 @@ class MainWindow(QMainWindow):
         self._pending_deletes: dict[str, tuple[str, DownloadRow | None]] = {}
         self._delete_counter = 0
 
+        # Streaming ("Watch"): the local server starts on first use
+        self._stream_server: StreamServer | None = None
+        self._player: PlayerView | None = None
+        self._was_maximized = False  # window state to restore after fullscreen
+
         concurrent = int(self.settings["max_concurrent_downloads"])
         self.torrent_service = TorrentService(active_downloads=concurrent)
         self.tasks = TaskManager(self.torrent_service)
@@ -117,7 +150,9 @@ class MainWindow(QMainWindow):
         self.resize(1400, 900)
         self.setMinimumSize(1000, 700)
 
-        central = QWidget()
+        # The painted night sky sits behind every page
+        self.sky = SkyBackground(self._dark)
+        central = self.sky
         self.setCentralWidget(central)
         layout = QHBoxLayout(central)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -126,40 +161,51 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._build_content(), stretch=1)
 
         self._apply_theme()
-        self._navigate_to(SEARCH_PAGE)
+        self._navigate_to(HOME_PAGE)
         self._scan_download_folder()
+        self._prune_stream_cache()  # leftovers from last time, if over the limit
 
     # ── Layout ────────────────────────────────────────────────────────────────
 
     def _build_sidebar(self) -> QWidget:
         self.sidebar = QWidget()
+        self.sidebar.setObjectName("sidebar")
+        self.sidebar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.sidebar.setFixedWidth(SIDEBAR_W)
         layout = QVBoxLayout(self.sidebar)
-        layout.setContentsMargins(0, 16, 0, 16)
-        layout.setSpacing(4)
+        layout.setContentsMargins(14, 26, 14, 20)
+        layout.setSpacing(6)
 
+        brand = QHBoxLayout()
+        brand.setSpacing(10)
+        brand.addStretch()
+        self.brand_moon = QLabel()
+        brand.addWidget(self.brand_moon)
+        self._easter_egg = EasterEggController(self.brand_moon, self.sky)
         title = QLabel("NyaaTorrent")
-        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        title.setFont(QFont(FONT_FAMILY, 16, QFont.Weight.Bold))
-        layout.addWidget(title)
-        layout.addSpacing(24)
+        title.setObjectName("brand")
+        brand.addWidget(title)
+        brand.addStretch()
+        layout.addLayout(brand)
+        layout.addSpacing(30)
 
         self.nav_buttons: list[QPushButton] = []
-        for index, label in enumerate(["Main", "Downloads"]):
+        pages = ["Home", "Search", "Favorites", "Downloads", "Settings", "▶ Player"]
+        for index, label in enumerate(pages):
             btn = QPushButton(label)
-            btn.setFlat(True)
-            btn.setFixedHeight(42)
+            btn.setObjectName("nav")
+            btn.setFixedHeight(44)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setFont(QFont(FONT_FAMILY, 12))
             btn.clicked.connect(lambda _checked, i=index: self._navigate_to(i))
             self.nav_buttons.append(btn)
             layout.addWidget(btn)
+        self.nav_buttons[PLAYER_PAGE].hide()  # shown while something is playing
 
         layout.addStretch()
 
         self.theme_btn = QPushButton()
-        self.theme_btn.setFlat(True)
-        self.theme_btn.setFixedHeight(36)
+        self.theme_btn.setObjectName("themeToggle")
+        self.theme_btn.setFixedHeight(32)
         self.theme_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.theme_btn.clicked.connect(self._toggle_theme)
         layout.addWidget(self.theme_btn, alignment=Qt.AlignmentFlag.AlignCenter)
@@ -168,12 +214,22 @@ class MainWindow(QMainWindow):
     def _build_content(self) -> QWidget:
         content = QWidget()
         layout = QVBoxLayout(content)
-        layout.setContentsMargins(20, 16, 20, 16)
-        layout.setSpacing(12)
+        layout.setContentsMargins(*CONTENT_MARGINS)
+        layout.setSpacing(16)
+        self.content_layout = layout
 
         self.stacked = QStackedWidget()
+        self.home_page = HomePage()
+        self.home_page.search_requested.connect(self._search_for)
+        self.stacked.addWidget(self.home_page)
         self.stacked.addWidget(self._build_search_page())
+        self.stacked.addWidget(self._build_favorites_page())
         self.stacked.addWidget(self._build_downloads_page())
+        self.stacked.addWidget(self._build_settings_page())
+        self.player_page = QWidget()  # holds the PlayerView while watching
+        self.player_layout = QVBoxLayout(self.player_page)
+        self.player_layout.setContentsMargins(0, 0, 0, 0)
+        self.stacked.addWidget(self.player_page)
         layout.addWidget(self.stacked)
         return content
 
@@ -181,16 +237,21 @@ class MainWindow(QMainWindow):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
+        layout.setSpacing(14)
+
+        title = QLabel("Search")
+        title.setObjectName("pageTitle")
+        layout.addWidget(title)
 
         controls = QFrame()
         controls.setObjectName("card")
         bar = QHBoxLayout(controls)
-        bar.setContentsMargins(16, 12, 16, 12)
+        bar.setContentsMargins(14, 12, 14, 12)
         bar.setSpacing(8)
 
         self.keyword_entry = QLineEdit()
-        self.keyword_entry.setFixedHeight(36)
+        self.keyword_entry.setObjectName("search")
+        self.keyword_entry.setFixedHeight(40)
         self.keyword_entry.setPlaceholderText("Search anime, movies, music...")
         self.keyword_entry.returnPressed.connect(self._search)
         self.keyword_entry.installEventFilter(self)  # show history on click
@@ -215,7 +276,7 @@ class MainWindow(QMainWindow):
         self._fill_subcategories(self.settings["default_subcategory"])
         bar.addWidget(self.subcategory_box)
 
-        bar.addWidget(self._button("Search", self._search))
+        bar.addWidget(self._button("Search", self._search, "primary"))
 
         self.limit_box = self._combo(
             LIMIT_OPTIONS,
@@ -231,7 +292,7 @@ class MainWindow(QMainWindow):
         bar.addWidget(self.sort_box)
 
         self.sort_dir_btn = QPushButton("▲" if self.sort_ascending else "▼")
-        self.sort_dir_btn.setFixedSize(36, 36)
+        self.sort_dir_btn.setFixedSize(40, 40)
         self.sort_dir_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.sort_dir_btn.clicked.connect(self._toggle_sort_direction)
         bar.addWidget(self.sort_dir_btn)
@@ -239,15 +300,41 @@ class MainWindow(QMainWindow):
 
         header = QHBoxLayout()
         results_title = QLabel("Search Results")
-        results_title.setFont(QFont(FONT_FAMILY, 14, QFont.Weight.Bold))
+        results_title.setObjectName("sectionTitle")
         header.addWidget(results_title)
         self.results_count = QLabel("")
-        self.results_count.setFont(QFont(FONT_FAMILY, 11))
+        self.results_count.setObjectName("count")
         header.addWidget(self.results_count)
         header.addStretch()
         layout.addLayout(header)
 
         scroll, self.results_layout = self._scroll_list(spacing=8)
+        layout.addWidget(scroll, stretch=1)
+        return page
+
+    def _build_favorites_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+
+        header = QHBoxLayout()
+        title = QLabel("Favorites")
+        title.setObjectName("pageTitle")
+        header.addWidget(title)
+        self.favorites_count = QLabel("")
+        self.favorites_count.setObjectName("count")
+        header.addWidget(self.favorites_count)
+        header.addStretch()
+        layout.addLayout(header)
+
+        self.favorites_empty = QLabel(
+            "No favorites yet. Press the heart on a search result to add it here."
+        )
+        self.favorites_empty.setObjectName("hint")
+        layout.addWidget(self.favorites_empty)
+
+        scroll, self.favorites_layout = self._scroll_list(spacing=8)
         layout.addWidget(scroll, stretch=1)
         return page
 
@@ -259,10 +346,10 @@ class MainWindow(QMainWindow):
 
         header = QHBoxLayout()
         title = QLabel("Downloads")
-        title.setFont(QFont(FONT_FAMILY, 16, QFont.Weight.Bold))
+        title.setObjectName("pageTitle")
         header.addWidget(title)
         self.downloads_page_count = QLabel("(0)")
-        self.downloads_page_count.setFont(QFont(FONT_FAMILY, 12))
+        self.downloads_page_count.setObjectName("count")
         header.addWidget(self.downloads_page_count)
         header.addStretch()
         layout.addLayout(header)
@@ -271,11 +358,12 @@ class MainWindow(QMainWindow):
         bar.setSpacing(8)
         bar.addWidget(QLabel("Save to"))
         self.path_entry = QLineEdit(self.settings["download_path"])
+        self.path_entry.setFixedHeight(40)
         self.path_entry.editingFinished.connect(self._on_download_dir_edited)
         bar.addWidget(self.path_entry, stretch=1)
         bar.addWidget(self._button("Browse", self._browse_download_dir))
         bar.addWidget(self._button("Refresh", self._scan_download_folder))
-        bar.addWidget(self._button("Delete", self._delete_selected))
+        bar.addWidget(self._button("Delete", self._delete_selected, "danger"))
         bar.addWidget(self._button("Move Selected", self._move_selected))
         bar.addWidget(self._button("Cancel All", self._cancel_all_downloads))
         bar.addStretch()
@@ -289,14 +377,114 @@ class MainWindow(QMainWindow):
         bar.addWidget(self.concurrent_box)
         layout.addLayout(bar)
 
-        scroll, self.downloads_layout = self._scroll_list(spacing=0)
+        scroll, self.downloads_layout = self._scroll_list(spacing=10)
         layout.addWidget(scroll, stretch=1)
         return page
 
+    def _build_settings_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+
+        title = QLabel("Settings")
+        title.setObjectName("pageTitle")
+        layout.addWidget(title)
+
+        card = QFrame()
+        card.setObjectName("card")
+        form = QFormLayout(card)
+        form.setContentsMargins(22, 18, 22, 18)
+        form.setHorizontalSpacing(20)
+        form.setVerticalSpacing(14)
+        form.setLabelAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
+        section = QLabel("Player")
+        section.setObjectName("sectionTitle")
+        form.addRow(section)
+        self.audio_language_box = self._combo(
+            AUDIO_LANGUAGE_OPTIONS,
+            self.settings["audio_language"],
+            partial(self._on_track_language_change, "audio_language"),
+            width=220,
+        )
+        form.addRow("Default audio", self.audio_language_box)
+        self.subtitle_language_box = self._combo(
+            SUBTITLE_LANGUAGE_OPTIONS,
+            self.settings["subtitle_language"],
+            partial(self._on_track_language_change, "subtitle_language"),
+            width=220,
+        )
+        form.addRow("Default subtitles", self.subtitle_language_box)
+        hint = QLabel(
+            "Used when an episode starts. If a file has no track in that "
+            "language, its own default is used. Full subtitles are preferred "
+            'over "Signs & Songs" tracks.'
+        )
+        hint.setWordWrap(True)
+        hint.setObjectName("hint")
+        form.addRow(hint)
+
+        streaming = QLabel("Streaming")
+        streaming.setObjectName("sectionTitle")
+        form.addRow(streaming)
+        self.buffer_box = self._combo(
+            BUFFER_SIZE_OPTIONS,
+            self.settings["buffer_size"],
+            partial(self._save_setting, "buffer_size"),
+            width=220,
+        )
+        form.addRow("Buffer before playback", self.buffer_box)
+        self.read_ahead_box = self._combo(
+            list(READ_AHEAD_OPTIONS),
+            self.settings["read_ahead"],
+            partial(self._save_setting, "read_ahead"),
+            width=220,
+        )
+        form.addRow("Download ahead while playing", self.read_ahead_box)
+        self.cache_box = self._combo(
+            list(CACHE_SIZE_OPTIONS),
+            self.settings["cache_size"],
+            self._on_cache_size_change,
+            width=220,
+        )
+        form.addRow("Keep watched episodes", self.cache_box)
+        cache_row = QHBoxLayout()
+        cache_row.setSpacing(12)
+        clear_cache = self._button("Clear cache", self._clear_stream_cache)
+        clear_cache.setFixedWidth(140)
+        cache_row.addWidget(clear_cache)
+        self.cache_usage_label = QLabel()
+        self.cache_usage_label.setObjectName("hint")
+        cache_row.addWidget(self.cache_usage_label)
+        cache_row.addStretch()
+        form.addRow("Stream cache", cache_row)
+        buffer_hint = QLabel(
+            "Buffer: how much of an episode downloads before it starts. Bigger "
+            "starts later but stutters less on slow torrents.\n"
+            "Download ahead: how much video keeps downloading past where you "
+            "are, turned into MB from each episode's bitrate.\n"
+            "Keep watched episodes: instead of deleting a stream when you stop, "
+            "keep recent ones on disk so rewatching or resuming starts "
+            "instantly. The oldest are removed first.\n"
+            "Changes apply the next time you press Watch."
+        )
+        buffer_hint.setWordWrap(True)
+        buffer_hint.setObjectName("hint")
+        form.addRow(buffer_hint)
+        layout.addWidget(card)
+        layout.addStretch()
+        return page
+
     @staticmethod
-    def _button(text: str, on_click: Callable[[], None]) -> QPushButton:
+    def _button(
+        text: str, on_click: Callable[[], None], variant: str = ""
+    ) -> QPushButton:
+        """A toolbar button; variant is "primary", "danger" or "" (glass)."""
         btn = QPushButton(text)
-        btn.setFixedHeight(36)
+        btn.setObjectName(variant)
+        btn.setFixedHeight(40)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.clicked.connect(on_click)
         return btn
@@ -311,7 +499,7 @@ class MainWindow(QMainWindow):
         box = QComboBox()
         box.addItems(items)
         box.setCurrentText(current)
-        box.setFixedHeight(36)
+        box.setFixedHeight(40)
         if width:
             box.setFixedWidth(width)
         box.currentTextChanged.connect(on_change)  # after setCurrentText on purpose
@@ -321,7 +509,6 @@ class MainWindow(QMainWindow):
     def _scroll_list(spacing: int) -> tuple[QScrollArea, QVBoxLayout]:
         """A vertical scrolling list. Rows go before the trailing stretch."""
         container = QWidget()
-        container.setStyleSheet("background: transparent;")
         layout = QVBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(spacing)
@@ -331,13 +518,18 @@ class MainWindow(QMainWindow):
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
         scroll.setWidget(container)
         return scroll, layout
 
     # ── Navigation and theme ──────────────────────────────────────────────────
 
     def _navigate_to(self, index: int) -> None:
+        if index == HOME_PAGE:
+            self.home_page.load_once()
+        if index == SETTINGS_PAGE:
+            self._update_cache_usage()
+        if index == FAVORITES_PAGE:
+            self._refresh_favorites()  # picks up new favorites and progress
         self.stacked.setCurrentIndex(index)
         for i, btn in enumerate(self.nav_buttons):
             btn.setProperty("active", i == index)
@@ -355,18 +547,17 @@ class MainWindow(QMainWindow):
         self._apply_theme()
 
     def _apply_theme(self) -> None:
+        p = palette(self._dark)
         self.setStyleSheet(get_stylesheet(self._dark))
-        self.sidebar.setStyleSheet(
-            f"background-color: {themed('sidebar', self._dark)};"
+        self.sky.set_dark(self._dark)
+        self.brand_moon.setPixmap(moon_pixmap(p["moon"], 22))
+        # The toggle shows the theme you switch to
+        self.theme_btn.setText("  Dawn" if self._dark else "  Night")
+        self.theme_btn.setIcon(
+            sun_icon(p["moon"], 16) if self._dark else moon_icon(p["primary"], 16)
         )
-        self.theme_btn.setText("Dark mode" if self._dark else "Light mode")
-        self.theme_btn.setStyleSheet(
-            f"color: {themed('muted', self._dark)}; background: transparent;"
-        )
-        for card in self._result_cards:
+        for card in self._result_cards + self._favorite_cards:
             card.apply_theme(self._dark)
-        for row in self._all_download_rows():
-            row.apply_theme(self._dark)
         self._refresh_nav_styles()
 
     # ── Settings ──────────────────────────────────────────────────────────────
@@ -374,6 +565,40 @@ class MainWindow(QMainWindow):
     def _save_setting(self, key: str, value: object) -> None:
         self.settings[key] = value
         save_settings(self.settings)
+
+    # ── Stream cache ──────────────────────────────────────────────────────────
+
+    def _active_cache_entries(self) -> set[str]:
+        entry = self._player.cache_entry() if self._player else None
+        return {entry} if entry else set()
+
+    def _prune_stream_cache(self) -> None:
+        """Keep the stream cache within the chosen size (never touching what's
+        playing)."""
+        limit = cache_limit_bytes(self.settings["cache_size"])
+        prune_cache(STREAM_CACHE_DIR, limit, keep=self._active_cache_entries())
+        self._update_cache_usage()
+
+    def _clear_stream_cache(self) -> None:
+        prune_cache(STREAM_CACHE_DIR, 0, keep=self._active_cache_entries())
+        self._update_cache_usage()
+
+    def _update_cache_usage(self) -> None:
+        used = cache_usage(STREAM_CACHE_DIR)
+        limit = cache_limit_bytes(self.settings["cache_size"])
+        text = f"{used / 1024**3:.2f} GB used"
+        if limit:
+            text += f" of {limit // 1024**3} GB"
+        self.cache_usage_label.setText(text)
+
+    def _on_cache_size_change(self, value: str) -> None:
+        self._save_setting("cache_size", value)
+        self._prune_stream_cache()
+
+    def _on_track_language_change(self, key: str, value: str) -> None:
+        self._save_setting(key, value)
+        if self._player is not None:
+            self._player.apply_track_preferences()
 
     def _selected_category_id(self) -> int:
         return categories.category_id(self.category_box.currentText())
@@ -416,6 +641,13 @@ class MainWindow(QMainWindow):
 
     # ── Search ────────────────────────────────────────────────────────────────
 
+    def _search_for(self, keyword: str) -> None:
+        """Search nyaa's Anime category for `keyword` (from the home page)."""
+        self.keyword_entry.setText(keyword)
+        self.category_box.setCurrentText("Anime")
+        self._navigate_to(SEARCH_PAGE)
+        self._search()
+
     def _search(self) -> None:
         keyword = self.keyword_entry.text().strip()
         category = self._selected_category_id()
@@ -451,7 +683,7 @@ class MainWindow(QMainWindow):
         results = self._sorted_results(self._last_results)
         self.results_count.setText(f"{len(results)} results")
         for result in results:
-            card = ResultCard(result, self._dark, self._download)
+            card = self._make_card(result)
             self._result_cards.append(card)
             self.results_layout.insertWidget(self.results_layout.count() - 1, card)
 
@@ -493,6 +725,64 @@ class MainWindow(QMainWindow):
         self._history_completer.setCompletionPrefix("")
         self._history_completer.complete()
 
+    # ── Favorites and watch progress ──────────────────────────────────────────
+
+    def _make_card(self, result: SearchResult) -> ResultCard:
+        card = ResultCard(
+            result,
+            self._dark,
+            self._download,
+            self._watch,
+            self._toggle_favorite,
+            is_favorite=self.library.is_favorite(result.magnet),
+            info=self._watch_info(result.magnet),
+            details=True,
+        )
+        card.expanded.connect(self._on_card_expanded)
+        return card
+
+    def _on_card_expanded(self, card: ResultCard) -> None:
+        """One open card at a time: fold the others in the same list."""
+        for other in self._result_cards + self._favorite_cards:
+            if other is not card and other.is_expanded:
+                other.collapse_details()
+
+    def _watch_info(self, magnet: str) -> str:
+        progress = self.library.last_watched(magnet)
+        if not progress:
+            return ""
+        if is_finished(progress):
+            return f"Watched: {progress['episode_name']}"
+        position = format_time(progress["position"])
+        return f"Last watched: {progress['episode_name']} at {position}"
+
+    def _toggle_favorite(self, card: ResultCard) -> None:
+        magnet = card.result.magnet
+        if card.is_favorite:
+            self.library.remove_favorite(magnet)
+        else:
+            self.library.add_favorite(card.result)
+        favorite = not card.is_favorite
+        # Keep the same torrent's heart in sync on both pages
+        for other in self._result_cards + self._favorite_cards:
+            if other.result.magnet == magnet:
+                other.set_favorite(favorite)
+        if self.stacked.currentIndex() == FAVORITES_PAGE:
+            self._refresh_favorites()
+
+    def _refresh_favorites(self) -> None:
+        for card in self._favorite_cards:
+            self.favorites_layout.removeWidget(card)
+            card.deleteLater()
+        self._favorite_cards.clear()
+        favorites = self.library.favorites()
+        for result in favorites:
+            card = self._make_card(result)
+            self._favorite_cards.append(card)
+            self.favorites_layout.insertWidget(self.favorites_layout.count() - 1, card)
+        self.favorites_count.setText(f"({len(favorites)})" if favorites else "")
+        self.favorites_empty.setVisible(not favorites)
+
     # ── Downloads ─────────────────────────────────────────────────────────────
 
     def _download(self, magnet: str, name: str) -> None:
@@ -522,7 +812,7 @@ class MainWindow(QMainWindow):
         self._save_download_dir()
         self._download_counter += 1
         dl_id = self._download_counter
-        row = DownloadRow(name, self._dark, in_progress=True)
+        row = DownloadRow(name, in_progress=True)
         row.cancel_button.clicked.connect(lambda: self._cancel_download(dl_id))
         self.downloads_layout.insertWidget(0, row)
         self.active_downloads[dl_id] = ActiveDownload(row, name, magnet)
@@ -544,7 +834,7 @@ class MainWindow(QMainWindow):
             return
         if dl.row.cancel_button:
             dl.row.cancel_button.setEnabled(False)
-        dl.row.set_status("Cancelling...", COLORS["danger"])
+        dl.row.set_status("Cancelling...", "error")
         # Last: a download still waiting in the queue reports "Cancelled" right away
         self.tasks.cancel_download(dl_id)
 
@@ -558,6 +848,113 @@ class MainWindow(QMainWindow):
         self.nav_buttons[DOWNLOADS_PAGE].setText(
             f"Downloads ({count})" if count else "Downloads"
         )
+
+    # ── Streaming ─────────────────────────────────────────────────────────────
+
+    def _watch(self, result: SearchResult) -> None:
+        if not result.magnet:
+            QMessageBox.warning(
+                self, "Error", "No magnet link available for this torrent."
+            )
+            return
+        if not self._release_player():
+            return
+        try:
+            stream = StreamSession(
+                self.torrent_service.session,
+                result.magnet,
+                str(STREAM_CACHE_DIR),
+                prebuffer=buffer_bytes(self.settings["buffer_size"]),
+                read_ahead_seconds=read_ahead_seconds(self.settings["read_ahead"]),
+            )
+        except RuntimeError as exc:  # e.g. it is already being downloaded
+            QMessageBox.warning(self, "Can't stream", f"Couldn't start:\n{exc}")
+            return
+        self._open_player(stream, result.name, result.magnet)
+
+    def _watch_local(self, path: str, key: str) -> None:
+        """Play a finished download. `key` identifies it for resume: the magnet
+        when known (shared with streaming), otherwise the path."""
+        if not os.path.exists(path):
+            QMessageBox.warning(self, "Can't play", f"Not found:\n{path}")
+            return
+        if not self._release_player():
+            return
+        self._open_player(LocalSource(path), os.path.basename(path), key)
+
+    def _release_player(self) -> bool:
+        """Ask before replacing what's playing. False if the user said no."""
+        if self._player is None:
+            return True
+        reply = QMessageBox.question(
+            self,
+            "Watch something else?",
+            "Stop the current video and watch this one instead?",
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return False
+        return self._stop_current_player()
+
+    def _open_player(
+        self, stream: StreamSession | LocalSource, title: str, key: str
+    ) -> None:
+        if self._stream_server is None:
+            self._stream_server = StreamServer()
+        self._player = PlayerView(
+            stream,
+            self._stream_server,
+            title,
+            resume=self.library.last_watched(key),
+            on_progress=partial(self.library.save_progress, key, title),
+            settings=self.settings,
+            # Streams stay in the cache on Stop when a cache size is set
+            keep_files=isinstance(stream, StreamSession)
+            and cache_limit_bytes(self.settings["cache_size"]) > 0,
+        )
+        self._player.stopped.connect(self._close_player)
+        self._player.fullscreen_changed.connect(self._on_player_fullscreen)
+        self.player_layout.addWidget(self._player)
+        self.nav_buttons[PLAYER_PAGE].show()
+        self._navigate_to(PLAYER_PAGE)
+        self._player.setFocus()  # so Space/F work right away
+
+    def _on_player_fullscreen(self, on: bool) -> None:
+        """Fullscreen video: hide the sidebar and margins, fill the screen."""
+        if on:
+            self._was_maximized = self.isMaximized()
+            self.sidebar.hide()
+            self.content_layout.setContentsMargins(0, 0, 0, 0)
+            self.showFullScreen()
+        else:
+            self.sidebar.show()
+            self.content_layout.setContentsMargins(*CONTENT_MARGINS)
+            if self._was_maximized:
+                self.showMaximized()
+            else:
+                self.showNormal()
+
+    def _stop_current_player(self) -> bool:
+        """Stop and remove the player, if any. False if the user said no."""
+        if self._player is None:
+            return True
+        if not self._player.stop():
+            return False
+        self._close_player()
+        return True
+
+    def _close_player(self) -> None:
+        if self._player is None:
+            return
+        entry = self._player.cache_entry()
+        if entry is not None:
+            mark_used(STREAM_CACHE_DIR, entry)  # most recently watched
+        self.player_layout.removeWidget(self._player)
+        self._player.deleteLater()
+        self._player = None
+        self._prune_stream_cache()
+        self.nav_buttons[PLAYER_PAGE].hide()
+        if self.stacked.currentIndex() == PLAYER_PAGE:
+            self._navigate_to(SEARCH_PAGE)
 
     # ── Download folder: scan, delete, move ───────────────────────────────────
 
@@ -581,10 +978,9 @@ class MainWindow(QMainWindow):
 
     def _scan_download_folder(self) -> None:
         """Sync the "existing file" rows with what is in the download folder."""
+        folder = self._download_dir()
         try:
-            entries = [
-                e for e in os.listdir(self._download_dir()) if not e.startswith(".")
-            ]
+            entries = [e for e in os.listdir(folder) if not e.startswith(".")]
         except OSError:
             entries = []
         on_disk = {_normalize(entry): entry for entry in sorted(entries)}
@@ -601,7 +997,13 @@ class MainWindow(QMainWindow):
         }
         for key, name in on_disk.items():
             if key not in busy and key not in self._existing_rows:
-                row = DownloadRow(name, self._dark, in_progress=False)
+                row = DownloadRow(name, in_progress=False)
+                path = os.path.join(folder, name)
+                if has_videos(path):
+                    row.set_watchable(True)
+                    row.watch_button.clicked.connect(
+                        partial(self._watch_local, path, "file:" + _normalize(path))
+                    )
                 self._existing_rows[key] = row
                 self.downloads_layout.insertWidget(
                     self.downloads_layout.count() - 1, row
@@ -718,9 +1120,9 @@ class MainWindow(QMainWindow):
 
         status = payload.get("status")
         if status == "queued":
-            dl.row.set_status("Queued...", COLORS["warning"])
+            dl.row.set_status("Queued...", "warn")
         elif status == "fetching_metadata":
-            dl.row.set_status("Fetching metadata...", COLORS["warning"])
+            dl.row.set_status("Fetching metadata...", "warn")
         elif status == "downloading":
             info = (
                 f"{payload['speed']:.1f} MB/s | {payload['peers']} peers | "
@@ -735,6 +1137,12 @@ class MainWindow(QMainWindow):
             dl.path = payload.get("path")
             dl.row.real_name = dl.name
             dl.row.mark_complete()
+            if dl.path and has_videos(dl.path):
+                dl.row.set_watchable(True)
+                # Same key as streaming it, so resume works across both
+                dl.row.watch_button.clicked.connect(
+                    partial(self._watch_local, dl.path, dl.magnet)
+                )
             self._update_download_counts()
 
     def _on_task_error(self, task_type: str, task_id: object, msg: str) -> None:
@@ -748,7 +1156,7 @@ class MainWindow(QMainWindow):
                 return
             cancelled = "cancelled" in msg.lower()
             text = "Cancelled" if cancelled else f"Error: {truncate(msg, 40)}"
-            dl.row.set_status(text, COLORS["danger"])
+            dl.row.set_status(text, "error")
             QTimer.singleShot(
                 3000 if cancelled else 10000,
                 lambda: self._remove_download(task_id),
@@ -771,6 +1179,12 @@ class MainWindow(QMainWindow):
     # ── Shutdown ──────────────────────────────────────────────────────────────
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        if not self._stop_current_player():  # the user chose to keep streaming
+            event.ignore()
+            return
+        if self._stream_server:
+            self._stream_server.shutdown()
+        self.home_page.shutdown()
         self.tasks.shutdown()
         self.settings.update(
             theme="dark" if self._dark else "light",
