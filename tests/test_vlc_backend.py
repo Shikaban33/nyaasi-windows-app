@@ -94,19 +94,25 @@ class VlcBackend(unittest.TestCase):
 class AudioRetryDecision(unittest.TestCase):
     decide = staticmethod(vlc_backend.audio_retry_decision)
 
-    def test_audio_playing_means_no_reopen(self):
-        self.assertEqual(self.decide((25, 40), None, 5), ("ok", 40))
-
     def test_waits_while_no_video_is_shown(self):
         self.assertEqual(self.decide((0, 0), None, 5), ("wait", None))
 
-    def test_reopens_only_when_audio_stays_silent(self):
-        decision, played = self.decide((25, 0), None, 5)
-        self.assertEqual(decision, "wait")
-        self.assertEqual(self.decide((50, played), played, 4)[0], "reopen")
+    def test_first_check_with_video_only_records(self):
+        # Even with audio played already: the counts are for the whole media
+        self.assertEqual(self.decide((25, 40), None, 5), ("wait", (25, 40)))
 
-    def test_audio_starting_late_is_ok(self):
-        self.assertEqual(self.decide((50, 3), 0, 4), ("ok", 3))
+    def test_audio_still_playing_means_no_reopen(self):
+        self.assertEqual(self.decide((50, 80), (25, 40), 4)[0], "ok")
+
+    def test_audio_lost_mid_episode_reopens(self):
+        # Headphones unplugged: buffers played before, none since
+        self.assertEqual(self.decide((50, 40), (25, 40), 4)[0], "reopen")
+
+    def test_silent_from_the_start_reopens(self):
+        self.assertEqual(self.decide((50, 0), (25, 0), 4)[0], "reopen")
+
+    def test_stalled_video_waits(self):
+        self.assertEqual(self.decide((25, 0), (25, 0), 4), ("wait", (25, 0)))
 
     def test_gives_up_without_stats_or_checks(self):
         self.assertEqual(self.decide(None, None, 5)[0], "give_up")

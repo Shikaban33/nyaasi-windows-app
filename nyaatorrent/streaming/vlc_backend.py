@@ -237,26 +237,34 @@ class _VlcLog:
 
 
 def audio_retry_decision(
-    stats: tuple[int, int] | None, played: int | None, checks_left: int
-) -> tuple[str, int | None]:
+    stats: tuple[int, int] | None,
+    previous: tuple[int, int] | None,
+    checks_left: int,
+) -> tuple[str, tuple[int, int] | None]:
     """What to do about a logged audio output failure, from the media's
-    (pictures displayed, audio buffers played) and the audio buffer count of
-    the previous check (None before the first one with video).
+    (pictures displayed, audio buffers played) now and at the previous check
+    (None before the first one with video). The counts add up over the whole
+    media, so only how they moved between two checks says anything: audio
+    that played before the failure (a device unplugged mid-episode) doesn't
+    count.
 
-    "wait" while video hasn't started (still buffering) or to see whether the
-    count moves, "ok" once audio buffers play, "reopen" when video plays and
-    no audio does, "give_up" when out of checks or VLC has no statistics.
-    Returns the decision and the count to compare the next check against."""
+    "wait" while video hasn't started or has stalled (no sign either way) and
+    on the first check with video, "ok" when audio buffers played since the
+    previous check, "reopen" when pictures did and audio didn't, "give_up"
+    when out of checks or VLC has no statistics. Returns the decision and the
+    counts to compare the next check against."""
     if stats is None or checks_left <= 0:
-        return "give_up", played
+        return "give_up", previous
     pictures, abuffers = stats
     if pictures <= 0:
-        return "wait", played  # nothing shown yet: no sign either way
-    if played is None:
-        return ("ok", abuffers) if abuffers > 0 else ("wait", abuffers)
-    if abuffers > played:
-        return "ok", abuffers
-    return "reopen", abuffers
+        return "wait", None  # nothing shown yet
+    if previous is None:
+        return "wait", stats
+    if abuffers > previous[1]:
+        return "ok", stats
+    if pictures <= previous[0]:
+        return "wait", stats  # video stalled too (buffering)
+    return "reopen", stats
 
 
 @atexit.register
@@ -455,32 +463,35 @@ class VlcMediaPlayer(QObject):
         self._software = _software_decoding = True  # later episodes too
 
     def _schedule_audio_check(
-        self, source_id: int, checks_left: int, played: int | None
+        self, source_id: int, checks_left: int, previous: tuple[int, int] | None
     ) -> None:
         QTimer.singleShot(
             AUDIO_RETRY_DELAY_MS,
             self,
-            lambda: self._check_audio(source_id, checks_left, played),
+            lambda: self._check_audio(source_id, checks_left, previous),
         )
 
     def _check_audio(
-        self, source_id: int, checks_left: int, played: int | None
+        self, source_id: int, checks_left: int, previous: tuple[int, int] | None
     ) -> None:
         """After an audio output failure in VLC's log: reopen the media once
         if video plays but audio doesn't (see audio_retry_decision)."""
-        if (
-            self._released
-            or source_id != self._source_id
-            or self._restarting
-            or self._state != QMediaPlayer.PlaybackState.PlayingState
-        ):
-            return  # another source, stopped, or paused (no audio to expect)
-        stats = self._media_stats()
-        decision, played = audio_retry_decision(stats, played, checks_left)
+        if self._released or source_id != self._source_id:
+            return  # another source
+        if self._state == QMediaPlayer.PlaybackState.StoppedState:
+            return
+        if self._restarting or self._state != QMediaPlayer.PlaybackState.PlayingState:
+            # Paused or reopening: nothing to measure; look again later
+            if checks_left > 0:
+                self._schedule_audio_check(source_id, checks_left - 1, None)
+            return
+        decision, previous = audio_retry_decision(
+            self._media_stats(), previous, checks_left
+        )
         if decision == "reopen":
             self._reopen()
         elif decision == "wait":
-            self._schedule_audio_check(source_id, checks_left - 1, played)
+            self._schedule_audio_check(source_id, checks_left - 1, previous)
 
     def _media_stats(self) -> tuple[int, int] | None:
         """(pictures displayed, audio buffers played) of the current media,
