@@ -27,8 +27,22 @@ description: How work is split between worker agents and the tester agent in Nya
 4. **The tester verifies; it doesn't fix.** It runs the existing suites first,
    adds only the missing checks as kept tests, and reports findings ranked by
    severity with evidence (a failing test, an error, file:line).
-5. **Fixes go to a fixer agent** (a worker). When all fixers are done, a tester
-   re-verifies. Repeat until clean.
+5. **Fixes go to a fixer agent** (a worker). Re-verifying is batched (rule 6).
+6. **Testing is batched (owner's rule, 2026-12-21).** Not every fix gets a tester:
+   - Let several fixes pile up. After each worker finishes, the **owner builds and
+     tries the app** (Android Studio for Android, running the app for Windows).
+     That is the check for small fixes.
+   - Run **one light tester for the whole batch**: before a release or an engine
+     tag, after risky changes (torrent engine, streaming, safety, deleting files),
+     after big removals that break tests, every few rounds, or when the owner asks.
+     Otherwise don't spawn one; tell the owner the change is ready to build.
+7. **Workers delete tests for code they remove (owner's rule, 2026-12-21).** When
+   a worker deletes production code, it also deletes the tests and fixtures that
+   only tested that code, so the suite doesn't rot. It lists any other test it
+   broke in its report for the next tester.
+8. **Repeated runs** (flaky-test checks, benchmarks, stability loops):
+   preferably **2 runs**, never more than **4** (owner's rule, 2026-12-21).
+   E.g. `go test -count=2`, not 10.
 
 ## What the tester runs
 

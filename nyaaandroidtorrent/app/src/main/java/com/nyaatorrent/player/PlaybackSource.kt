@@ -28,7 +28,8 @@ sealed interface PlaybackSource {
     fun mediaSource(context: Context, video: VideoFile): MediaSource
     /** A URL for [video] that VLC can open (after [select]). */
     fun streamUri(video: VideoFile): Uri
-    fun setDuration(durationMs: Long) {}
+    /** [video]'s duration, ignored if another episode is selected by now. */
+    fun setDuration(video: VideoFile, durationMs: Long) {}
     /** Start downloading [video] (the next episode) in the background. */
     fun prefetch(video: VideoFile) {}
     fun close(keepFiles: Boolean)
@@ -52,7 +53,7 @@ class TorrentSource(val stream: StreamingSession, override val title: String) : 
     override fun videoFiles() = stream.videoFiles()
     override fun select(video: VideoFile, startFraction: Float) = stream.select(video, startFraction)
     override fun bufferStatus() = stream.bufferStatus()
-    override fun setDuration(durationMs: Long) = stream.setDuration(durationMs)
+    override fun setDuration(video: VideoFile, durationMs: Long) = stream.setDuration(video, durationMs)
     override fun prefetch(video: VideoFile) = stream.prefetch(video)
 
     override fun mediaSource(context: Context, video: VideoFile): MediaSource =

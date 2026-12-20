@@ -155,6 +155,14 @@ class EngineProcess:
         self.generation = 0
         self._last_start = -RESTART_EVERY
         self._closed = False
+        # Cache entries of streams closed while their open (or reopen, or
+        # .torrent hand-over) was still on its way: that finishes the close
+        # on the engine later, and until then the engine may still have their
+        # data open, so the cache trimming must leave it alone (entry -> count)
+        self._closing: dict[str, int] = {}
+        # Called (on the closing thread) each time such a late close is done:
+        # the data it left behind can be trimmed now (MainWindow prunes)
+        self.on_late_close_done: Callable[[], None] | None = None
 
     @property
     def exe(self) -> Path | None:
@@ -322,6 +330,30 @@ class EngineProcess:
             message = answer.get("error") or f"HTTP {response.status}"
             raise EngineError(str(message), response.status)
         return answer
+
+    def closing_cache_entries(self) -> set[str]:
+        """Cache entries of streams whose close on the engine is still to come
+        (see GoStreamSession.close): the cache trimming must keep them."""
+        with self._lock:
+            return set(self._closing)
+
+    def _closing_begin(self, entry: str) -> None:
+        with self._lock:
+            self._closing[entry] = self._closing.get(entry, 0) + 1
+
+    def _closing_end(self, entry: str) -> None:
+        with self._lock:
+            left = self._closing.get(entry, 0) - 1
+            if left > 0:
+                self._closing[entry] = left
+            else:
+                self._closing.pop(entry, None)
+        callback = self.on_late_close_done
+        if callback is not None:
+            try:
+                callback()
+            except Exception:  # noqa: BLE001 (never break the closing thread)
+                log.exception("on_late_close_done failed")
 
     def shutdown(self) -> None:
         """Stop the engine (it saves its state first). Safe to call again."""
@@ -533,13 +565,20 @@ class GoStreamSession:
     once retries of a transient failure, the engine restarting, ran out). It
     never waits for Nyaa's .torrent: that comes later, see _add_torrent.
 
-    No engine request is ever made while `_lock` is held, and the methods the
-    GUI thread calls (select, stream_url, stats, prebuffer_status, close)
-    never start the engine or wait for its start: after a crash the torrent is
-    opened again on a thread of its own (_reopen), and until then they raise
-    EngineRestartingError (or report nothing)."""
+    No engine request is ever made while `_lock` is held. The methods the GUI
+    thread calls never start the engine or wait for its start: after a crash
+    the torrent is opened again on a thread of its own (_reopen), and until
+    then they raise EngineRestartingError (or report nothing). select(),
+    set_duration() and prebuffer_status() make no engine request at all:
+    select() records the choice and sends its requests from a thread of its
+    own (wait_idle() waits for those), and prebuffer_status() returns the
+    last known status (refresh_prebuffer_status() asks the engine, from the
+    player's status thread)."""
 
     shared = False  # never a download's torrent (those stay on libtorrent)
+    # select() never blocks and check_health/prefetch need no lock around
+    # them against it (PlayerView's status thread: see _StatusPoller)
+    background_requests = True
 
     def __init__(
         self,
@@ -573,12 +612,28 @@ class GoStreamSession:
         self.file: VideoFile | None = None
         self._start_offset = 0
         self._info: dict | None = None  # GET /t/{h} once it has metadata
+        # Preload ids are numbered by the engine process: after a restart the
+        # new one counts from 1 again, so each id keeps the engine generation
+        # it came from, and is only ever cancelled on that one
         self._preload: int | None = None  # the selected file's (urgent)
+        self._preload_generation = 0
         self._preload_starting: VideoFile | None = None  # its request on its way
-        # file index -> background preload (PREFETCH_PENDING: on its way)
-        self._prefetches: dict[int, int] = {}
+        # file index -> (background preload, generation); (PREFETCH_PENDING, 0)
+        # while its request is on its way
+        self._prefetches: dict[int, tuple[int, int]] = {}
+        # prebuffer_status(): (file, engine generation, status) last asked
+        self._prebuffer_known: tuple[VideoFile, int, tuple[int, int, bool]] | None = (
+            None
+        )
+        self._refreshing = False  # a refresh_prebuffer_status is on its way
+        # select() and set_duration(): requests sent from threads of their own
+        self._jobs = 0
+        self._jobs_done = threading.Condition()
         # close(): what it asked for, for handles that turn up after it
         self._delete_on_close = True
+        # close() came while an open, a reopen or the .torrent hand-over was
+        # on its way: the engine-side close comes later (_end_late_close)
+        self._late_close = False
         # _add_torrent's extra handle is open: close() leaves our own handle's
         # close (the one that may delete) to it, see _add_torrent
         self._extra_open = False
@@ -604,12 +659,16 @@ class GoStreamSession:
     # ── Opening ───────────────────────────────────────────────────────────────
 
     def _adopt(self, warm: WarmHandle) -> None:
-        """Take over a warm handle instead of opening the torrent again."""
-        if warm.preload is not None:
-            self._cancel_preload(warm.preload)
+        """Take over a warm handle instead of opening the torrent again (the
+        warmer's preload is cancelled in the background: the constructor runs
+        on the GUI thread)."""
         with self._lock:
             self._handle, self._generation = warm.handle, warm.generation
         self._opened.set()
+        if warm.preload is not None:
+            self._in_background(
+                "go-stream-adopt", self._cancel_preload, warm.preload, warm.generation
+            )
 
     def _open(self, torrent_url: str | None) -> None:
         """Open the torrent at once: with its saved .torrent if there is one,
@@ -617,16 +676,24 @@ class GoStreamSession:
         this thread, and handed over when it comes (_add_torrent)."""
         torrent = saved_torrent(self._cache_dir / METADATA_DIR_NAME, self.info_hash)
         try:
+            opened = self._open_handle(torrent)
+        finally:
+            self._opened.set()  # (after a late close: nothing is left open then)
+            self._end_late_close()
+        if opened and torrent is None and torrent_url:
+            self._add_torrent(torrent_url)
+
+    def _open_handle(self, torrent: bytes | None) -> bool:
+        """_open's request. True when the torrent is open (and still wanted)."""
+        try:
             answer = self._open_retrying(torrent)
             handle, generation = int(answer["handle"]), self._engine.generation
         except StreamClosedError:
-            self._opened.set()  # closed meanwhile: nothing was opened
-            return
+            return False  # closed meanwhile: nothing was opened
         except (EngineError, KeyError, TypeError, ValueError) as exc:
             self.open_error = str(exc) or "the torrent engine failed"
             log.warning("Couldn't open %s: %s", self.info_hash, self.open_error)
-            self._opened.set()
-            return
+            return False
         # The request ran without the lock: close() may have come meanwhile.
         # It found no handle then, so this one is closed here, as it asked.
         with self._lock:
@@ -638,11 +705,8 @@ class GoStreamSession:
             delete = self._delete_on_close
         if closed:
             self._close_handle(handle, delete)
-            self._opened.set()  # (after the close: nothing is left open then)
-            return
-        self._opened.set()
-        if torrent is None and torrent_url:
-            self._add_torrent(torrent_url)
+            return False
+        return True
 
     def _open_retrying(self, torrent: bytes | None) -> dict:
         """POST /open, tried again a few times while the engine is (re)starting.
@@ -692,10 +756,16 @@ class GoStreamSession:
                 self._close_handle(extra, delete=False)
         finally:
             with self._lock:
-                self._extra_open = False
                 deferred, self._deferred_close = self._deferred_close, None
+                if deferred is None:
+                    self._extra_open = False
             if deferred is not None:
+                # (close() came: _extra_open stays set until this is done, so
+                # _end_late_close doesn't end the late close before it)
                 self._close_handle(*deferred)
+                with self._lock:
+                    self._extra_open = False
+            self._end_late_close()
 
     def _handle_now(self, wait: bool = False) -> int:
         """The handle. If the engine restarted since (its handles are gone),
@@ -768,6 +838,7 @@ class GoStreamSession:
             log.info("Couldn't open %s again: %s", self.info_hash, exc)
         finally:
             self._reopen_done.set()
+            self._end_late_close()
 
     def _call(
         self, method: str, path: str, body: dict | None = None, wait: bool = False
@@ -817,20 +888,35 @@ class GoStreamSession:
 
     def select(self, video: VideoFile, start_fraction: float = 0.0) -> None:
         """Start streaming `video` (or switch to it): its start, its end and
-        the resume point are fetched first (an urgent preload)."""
+        the resume point are fetched first (an urgent preload). Never blocks
+        (the GUI thread calls it): the choice is recorded at once, and the
+        engine requests (cancelling the old preloads, the new preload, the
+        read-ahead) are sent from a thread of their own."""
         # Back off a little: the resume estimate (time / duration) is rough
         estimate = int(video.size * min(max(start_fraction, 0.0), 1.0))
         with self._lock:
-            old, self._preload = self._preload, None
+            old = (self._preload, self._preload_generation)
+            self._preload = None
             prefetches = list(self._prefetches.values())
             self._prefetches = {}
             self.file = video
             self._start_offset = max(0, estimate - self._prebuffer // 2)
             self._stalled_since = None
             self._last_downloaded = -1
-        for preload in [old, *prefetches]:
-            if preload is not None and preload >= 0:
-                self._cancel_preload(preload)
+            self._prebuffer_known = None
+        cancels = [
+            (preload, generation)
+            for preload, generation in [old, *prefetches]
+            if preload is not None and preload >= 0
+        ]
+        self._in_background("go-stream-select", self._set_up, video, cancels)
+
+    def _set_up(self, video: VideoFile, cancels: list[tuple[int, int]]) -> None:
+        """select()'s requests (on a thread of its own)."""
+        for preload, generation in cancels:
+            self._cancel_preload(preload, generation)
+        if self.file is not video:
+            return  # switched again meanwhile: that select sets its file up
         try:
             self._start_preload(video)
             self._send_read_ahead()
@@ -839,10 +925,36 @@ class GoStreamSession:
         except StreamClosedError:
             pass
 
+    def _in_background(self, name: str, job: Callable, *args) -> None:
+        """Run `job(*args)` on a thread of its own (engine requests the GUI
+        thread must not wait for). wait_idle() waits for it."""
+
+        def run() -> None:
+            try:
+                job(*args)
+            except Exception:  # noqa: BLE001 (a thread of its own: log it)
+                log.exception("%s failed", name)
+            finally:
+                with self._jobs_done:
+                    self._jobs -= 1
+                    self._jobs_done.notify_all()
+
+        with self._jobs_done:
+            self._jobs += 1
+        threading.Thread(target=run, name=name, daemon=True).start()
+
+    def wait_idle(self, timeout: float = 10.0) -> bool:
+        """Wait for the requests select() and set_duration() sent in the
+        background (tests and tools). False if they took longer."""
+        with self._jobs_done:
+            return self._jobs_done.wait_for(lambda: self._jobs == 0, timeout)
+
     def _start_preload(self, video: VideoFile) -> None:
         """The urgent preload of `video`, unless it has one (or one is on its
         way). The request runs without the lock; a preload that comes back
-        for a file no longer selected is cancelled."""
+        for a file no longer selected is cancelled. One that came from
+        another engine generation than asked for (a restart in between) is
+        neither kept nor cancelled: its id may be someone else's there."""
         with self._lock:
             if self.file is not video or self._preload_starting is video:
                 return
@@ -857,6 +969,7 @@ class GoStreamSession:
                 "resume_bytes": self._prebuffer if self._start_offset else 0,
                 "background": False,
             }
+        generation = self._engine.generation
         preload = None
         try:
             answer = self._call("POST", "/t/{h}/preload", body)
@@ -867,16 +980,21 @@ class GoStreamSession:
                     self._preload_starting = None
                 wanted = (
                     preload is not None
+                    and generation == self._engine.generation
                     and self.file is video
                     and self._preload is None
                     and not self._closed.is_set()
                 )
                 if wanted:
-                    self._preload = preload
+                    self._preload, self._preload_generation = preload, generation
         if preload is not None and not wanted:
-            self._cancel_preload(preload)
+            self._cancel_preload(preload, generation)
 
-    def _cancel_preload(self, preload: int) -> None:
+    def _cancel_preload(self, preload: int, generation: int) -> None:
+        """Cancel `preload`, made on engine generation `generation`: never on
+        another one (ids start at 1 again on a restarted engine)."""
+        if generation != self._engine.generation:
+            return  # gone with the engine it was made on
         try:
             self._engine.request("POST", f"/p/{preload}/cancel", {}, start=False)
         except EngineError:
@@ -885,41 +1003,105 @@ class GoStreamSession:
     def prebuffer_status(self) -> tuple[int, int, bool]:
         """(bytes downloaded, bytes needed, ready) of what the player needs
         before it can start: the selected file's start, end and resume point.
-        Never blocks on the engine: after a restart it reports nothing until
+        Never makes an engine request (the GUI thread calls it): the last
+        known status, refreshed by refresh_prebuffer_status() (the player's
+        status thread), or else by a refresh started here in the background.
+        Reports nothing for a file just selected, or after a restart until
         _reopen has set the file up again."""
-        video = self.file
-        if video is None or self._closed.is_set():
+        if self.file is None or self._closed.is_set():
             return 0, 0, False
+        with self._lock:
+            start = not self._refreshing
+            if start:
+                self._refreshing = True
+        if start:
+            threading.Thread(
+                target=self._refresh_claimed, name="go-stream-prebuffer", daemon=True
+            ).start()
+        return self._known_status()
+
+    def refresh_prebuffer_status(self) -> tuple[int, int, bool]:
+        """Ask the engine for prebuffer_status() (blocks up to REQUEST_TIMEOUT:
+        never on the GUI thread) and return it. While another refresh is on
+        its way, returns the last known status instead of asking again."""
+        with self._lock:
+            busy = self._refreshing
+            self._refreshing = True
+        if not busy:
+            self._refresh_claimed()
+        return self._known_status()
+
+    def _known_status(self) -> tuple[int, int, bool]:
+        """The last status asked, if it's about the selected file on this
+        engine process."""
+        video = self.file
+        known = self._prebuffer_known
+        if (
+            video is None
+            or self._closed.is_set()
+            or known is None
+            or known[0] is not video
+            or known[1] != self._engine.generation
+        ):
+            return 0, 0, False
+        return known[2]
+
+    def _refresh_claimed(self) -> None:
+        """The refresh, `_refreshing` already set by the caller."""
+        try:
+            video = self.file
+            generation = self._engine.generation
+            status = self._ask_prebuffer_status(video)
+            if status is not None:
+                with self._lock:
+                    if self.file is video and generation == self._engine.generation:
+                        self._prebuffer_known = (video, generation, status)
+        except Exception:  # noqa: BLE001 (a thread of its own: log it)
+            log.exception("prebuffer status failed")
+        finally:
+            with self._lock:
+                self._refreshing = False
+
+    def _ask_prebuffer_status(
+        self, video: VideoFile | None
+    ) -> tuple[int, int, bool] | None:
+        """The engine's prebuffer status of `video` (None: not known now)."""
+        if video is None or self._closed.is_set():
+            return None
         try:
             self._handle_now()  # (after a restart: opens it again, in the background)
             if self._preload is None:
                 self._start_preload(video)  # (it failed before)
         except (EngineError, StreamClosedError, KeyError, TypeError, ValueError):
-            return 0, 0, False
-        preload = self._preload
-        if preload is None:
-            return 0, 0, False
+            return None
+        with self._lock:
+            preload, generation = self._preload, self._preload_generation
+        if preload is None or generation != self._engine.generation:
+            return None
         try:
             status = self._engine.request("GET", f"/p/{preload}", start=False)
         except EngineError as exc:
-            if exc.status == 404 and self._preload == preload:
-                self._preload = None  # forgotten (restarted): start it again
-            return 0, 0, False
+            if exc.status == 404:
+                with self._lock:
+                    if self._preload == preload:
+                        self._preload = None  # forgotten (restarted): start it again
+            return None
         if self.file is not video:  # select() ran meanwhile: out of date
-            return 0, 0, False
+            return None
         total, done = int(status.get("total", 0)), int(status.get("done", 0))
         ready = bool(status.get("finished")) or (total > 0 and done >= total)
         return min(done, total), total, ready
 
     def prefetch(self, video: VideoFile) -> None:
         """Preload what `video` (the next episode) needs before it can play,
-        below everything the player reads. Once per file."""
+        below everything the player reads. Once per file. Blocks on the
+        engine: the player's status thread calls it."""
         if self._closed.is_set() or self.file is None or video.index == self.file.index:
             return
         with self._lock:
             if video.index in self._prefetches:
                 return
-            self._prefetches[video.index] = PREFETCH_PENDING
+            self._prefetches[video.index] = (PREFETCH_PENDING, 0)
             prefetches = self._prefetches
         body = {
             "file": video.index,
@@ -929,6 +1111,7 @@ class GoStreamSession:
             "resume_bytes": 0,
             "background": True,
         }
+        generation = self._engine.generation
         preload = None
         try:
             preload = int(self._call("POST", "/t/{h}/preload", body)["preload"])
@@ -936,21 +1119,24 @@ class GoStreamSession:
             pass  # tried again on the next call
         with self._lock:
             # select() or a reopen cleared the list meanwhile: not wanted now
+            pending = prefetches.get(video.index, (None, 0))[0] == PREFETCH_PENDING
             wanted = (
                 preload is not None
+                and generation == self._engine.generation
                 and self._prefetches is prefetches
-                and prefetches.get(video.index) == PREFETCH_PENDING
+                and pending
                 and not self._closed.is_set()
             )
             if wanted:
-                prefetches[video.index] = preload
-            elif prefetches.get(video.index) == PREFETCH_PENDING:
+                prefetches[video.index] = (preload, generation)
+            elif pending:
                 del prefetches[video.index]
         if preload is not None and not wanted:
-            self._cancel_preload(preload)
+            self._cancel_preload(preload, generation)
 
     def set_duration(self, duration_ms: int) -> None:
-        """Turn the read-ahead time into bytes using the episode's bitrate."""
+        """Turn the read-ahead time into bytes using the episode's bitrate
+        (sent to the engine in the background: the GUI thread calls this)."""
         video = self.file
         if video is None or duration_ms <= 0:
             return
@@ -960,6 +1146,9 @@ class GoStreamSession:
             3 * self._prebuffer,
             int(bytes_per_second * self._read_ahead_seconds),
         )
+        self._in_background("go-stream-readahead", self._send_read_ahead_quietly)
+
+    def _send_read_ahead_quietly(self) -> None:
         try:
             self._send_read_ahead()
         except (EngineError, StreamClosedError):
@@ -1113,7 +1302,9 @@ class GoStreamSession:
         engine deletes it once no other handle (a warm one) has it open.
         Never waits for an open, a reopen or a .torrent hand-over on its way
         (GUI thread): it marks the session closed, and whichever of those
-        finishes later closes what it opened, with `delete_files`."""
+        finishes later closes what it opened, with `delete_files`. Until then
+        the cache entry stays in the engine's closing_cache_entries(), so the
+        cache trimming leaves the data the engine still has open alone."""
         with self._lock:
             if self._closed.is_set():
                 return
@@ -1125,9 +1316,34 @@ class GoStreamSession:
                 # Ours must be the last close, so the engine deletes the data:
                 # _add_torrent closes it once its extra handle is closed
                 self._deferred_close = (handle, delete_files)
-                return
-        if current:
+                late = True
+            else:
+                late = (handle is None and not self._opened.is_set()) or (
+                    handle is not None
+                    and not current
+                    and not self._reopen_done.is_set()
+                )
+            if late:
+                self._late_close = True
+                self._engine._closing_begin(self._entry)
+        if current and not late:
             self._close_handle(handle, delete_files)
+
+    def _end_late_close(self) -> None:
+        """A late close (see close) is done once nothing that may still open
+        or close a handle is on its way: the cache entry is released then.
+        Called by each of those when it finishes."""
+        with self._lock:
+            if (
+                not self._late_close
+                or not self._opened.is_set()
+                or self._extra_open
+                or not self._reopen_done.is_set()
+            ):
+                return
+            self._late_close = False
+            entry = self._entry
+        self._engine._closing_end(entry)
 
     def _close_handle(self, handle: int | None, delete: bool) -> None:
         if handle is None:

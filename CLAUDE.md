@@ -14,7 +14,7 @@ Before writing a new test script, run the existing suites. Add new checks to the
 - Fast suite: `make test`, or `uv run --no-sync python -m unittest discover -s tests -v`.
 - `NYAATORRENT_SLOW=1`: local-seeder and playback tests.
 - `NYAATORRENT_NETWORK=1`: real nyaa.si swarm tests. Keep requests to nyaa.si few.
-- Fast suite takes about 6 s. The slow suite (`NYAATORRENT_SLOW=1 make test`, or `make test_slow`) takes about 6 min.
+- Fast suite takes about 35 s. The slow suite (`NYAATORRENT_SLOW=1 make test`, or `make test_slow`) takes about 6 min.
 - Start every test module with `import helpers`, before any `nyaatorrent` import. That isolates HOME, USERPROFILE, TEMP and TMP and sets `NYAATORRENT_NO_AUDIO=1`.
 - Shared helpers:
   - `helpers.seeder.LocalSeeder` and `make_offline()` for torrents.

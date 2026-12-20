@@ -551,8 +551,12 @@ class GoWarmer:
 
     def _prime(self, key: str, warm: _GoWarm) -> None:
         """Preload the likely episode's start (or resume point) and end, in
-        the background, once the file list is there."""
+        the background, once the file list is there. Not on a restarted
+        engine (as _close): handles are numbered per process, so the old one
+        may be someone else's there; maintain() drops the warm torrent."""
         try:
+            if warm.generation != self._engine.generation:
+                return
             info = self._engine.request("GET", f"/t/{warm.handle}", start=False)
             if not info.get("has_metadata"):
                 return  # maintain() tries again
@@ -564,6 +568,8 @@ class GoWarmer:
             prebuffer = self._prebuffer()
             fraction = min(max(warm.start_fraction, 0.0), 1.0)
             start = max(0, int(video.size * fraction) - prebuffer // 2)
+            if warm.generation != self._engine.generation:
+                return  # restarted while the file list was asked for
             answer = self._engine.request(
                 "POST",
                 f"/t/{warm.handle}/preload",
@@ -577,6 +583,8 @@ class GoWarmer:
                 },
                 start=False,
             )
+            if warm.generation != self._engine.generation:
+                return  # its id belongs to another process: neither kept nor cancelled
             with self._lock:
                 taken = self._pool.get(key) is not warm
                 warm.preload = int(answer["preload"])

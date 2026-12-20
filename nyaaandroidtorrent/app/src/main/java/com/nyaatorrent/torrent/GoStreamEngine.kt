@@ -155,13 +155,15 @@ class GoStreamSession internal constructor(
     override fun select(video: VideoFile, startFraction: Float) {
         synchronized(lock) {
             if (closed) throw StreamClosedException()
+            // The new reader first: a read in flight keeps the old one until the swap.
+            // Throws TorrentEngineException (an IOException): shown on the player's error
+            // card. Nothing is cancelled before it opened: a failed open leaves the
+            // playing episode its start preload and the next one its prefetch
+            val r = torrent.openStream(video.index, goReadAheadBytes(video.size, 0, readAheadSeconds, prebuffer))
             start?.cancel()
             start = null
             // The next episode's background preload becomes the real thing
             prefetches.remove(video.index)?.cancel()
-            // The new reader first: a read in flight keeps the old one until the swap.
-            // Throws TorrentEngineException (an IOException): shown on the player's error card
-            val r = torrent.openStream(video.index, goReadAheadBytes(video.size, 0, readAheadSeconds, prebuffer))
             val (resumeAt, resumeBytes) = goResumeRange(video.size, startFraction, prebuffer)
             start = runCatching {
                 torrent.preload(video.index, prebuffer, GO_TAIL_BYTES, resumeAt, resumeBytes, background = false)
@@ -189,12 +191,17 @@ class GoStreamSession internal constructor(
         }
     }
 
-    /** Engine call (the reader's read-ahead): off the main thread. Ignored once closed. */
-    override fun setDuration(durationMs: Long) {
+    /**
+     * Engine call (the reader's read-ahead): off the main thread. Ignored once
+     * closed, and unless [video] is still the selected file (checked under the
+     * lock [select] swaps it under).
+     */
+    override fun setDuration(video: VideoFile, durationMs: Long) {
         if (durationMs <= 0) return
         synchronized(lock) {
             if (closed) return
             val s = selected ?: return
+            if (!goDurationApplies(video.index, s.file.index)) return
             s.reader.setReadAhead(goReadAheadBytes(s.file.size, durationMs, readAheadSeconds, prebuffer))
         }
     }
@@ -444,6 +451,14 @@ internal fun goAfterReaderClosed(readIndex: Int, selectedIndex: Int?, swapped: B
     swapped -> GoReadRetry.RETRY
     else -> GoReadRetry.FAIL
 }
+
+/**
+ * Whether a duration the player learned for file [forIndex] may set the
+ * read-ahead of the file selected now ([selectedIndex]): only the same file.
+ * The duration of the previous episode, arriving after a switch, is dropped.
+ */
+internal fun goDurationApplies(forIndex: Int, selectedIndex: Int?): Boolean =
+    selectedIndex != null && forIndex == selectedIndex
 
 /** What [GoStallWatch.check] found: the message ("" when fine) and whether to ask for peers now. */
 internal data class GoHealth(val problem: String, val reannounce: Boolean)

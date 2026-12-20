@@ -21,8 +21,32 @@ each other's streams); open errors are reported; check_health's wording and
 rate-limited reannounce; the warmer opening and preloading on the engine,
 handing its handle over instead of opening twice, its limits, idle drop and
 take-while-opening; a close while the open is still on its way leaves no
-handle behind; the real exe honours a magnet's x.pe peers (no tracker) and
-installs the .torrent of a second open on a torrent without peers.
+handle behind; GUI-thread calls (close, stream_url, stats, select,
+prebuffer_status) never wait for an engine request held under the session's
+lock or for an engine start (after a crash the torrent is opened again in the
+background), and a close during the .torrent hand-over still deletes the data;
+EngineProcess.ensure(wait=False) doesn't wait for a start in progress; an
+open is retried while the engine restarts, and open_error is set only once
+the retries ran out; each reading thread reads as a ?client= of its own (two
+concurrent reads used to end each other); a warm torrent dropped by the
+warmer stays in cache_entries() until its engine close is done (a prune in
+between could delete data the engine still had open); the real exe honours
+a magnet's x.pe peers (no tracker) and installs the .torrent of a second
+open on a torrent without peers; while the engine restarts the player shows
+"Waiting for the torrent engine..." and asks for the URL again, and that retry
+ends with stop() and with the widget's deletion (a timer firing into a deleted
+PlayerView); the real exe's file_bytes_completed (hash-checked pieces only)
+still reaches the file's size once the whole episode is here, which
+"Episode fully downloaded" and check_health's "nothing left to get stuck on"
+rely on; select() on a session whose engine restarted doesn't cancel its old
+preload ids on the NEW engine process (ids start at 1 again there, so the id
+may be someone else's preload), and the warmer doesn't prime a warm handle of
+an older engine process; a stream closed while its open (or the .torrent
+hand-over) is on its way stays in the engine's closing_cache_entries(), which
+MainWindow's cache trimming keeps, until that late close is done, and then a
+prune runs; select(), set_duration() and prebuffer_status() make no engine
+request on the calling (GUI) thread, and PlayerView switches episodes without
+waiting for the status thread's lock or engine requests.
 """
 
 import json
@@ -180,6 +204,7 @@ class Session(FakeEngineCase):
 
         first = videos[0]
         s.select(first, 0.5)
+        self.assertTrue(s.wait_idle())  # (its requests go out in the background)
         (preload,) = calls(self.engine, "POST", "/t/1/preload")
         start = int(first.size * 0.5) - MB // 2
         self.assertEqual(
@@ -195,8 +220,8 @@ class Session(FakeEngineCase):
         )
         readahead = calls(self.engine, "POST", "/t/1/readahead")
         self.assertEqual(readahead[-1][2], {"bytes": max(READ_AHEAD, 3 * MB)})
+        self.assertTrue(wait_until(lambda: s.prebuffer_status()[2], 5))
         done, needed, ready = s.prebuffer_status()
-        self.assertTrue(ready)
         self.assertEqual(done, needed)
 
         data = self.source(first.path)
@@ -223,6 +248,7 @@ class Session(FakeEngineCase):
         self.assertEqual(background[0][2]["file"], videos[1].index)
 
         s.set_duration(1000)  # 1 s: the read-ahead covers 60 s of it
+        self.assertTrue(s.wait_idle())
         self.assertEqual(
             calls(self.engine, "POST", "/t/1/readahead")[-1][2],
             {"bytes": max(READ_AHEAD, 3 * MB, first.size * 60)},
@@ -232,6 +258,7 @@ class Session(FakeEngineCase):
         )
 
         s.select(videos[1])  # the old preload and the prefetch are cancelled
+        self.assertTrue(s.wait_idle())
         self.assertEqual(len(calls(self.engine, "POST", "/p/")), 2)
         self.assertEqual(s.read(0, 10), self.source(videos[1].path)[:10])
 
@@ -272,6 +299,65 @@ class Session(FakeEngineCase):
         self.assertEqual(preloads[0]["file"], video.index)
         self.assertNotEqual(s.stream_url(), url)
         self.assertEqual(s.read(5, 5), self.source(video.path)[5:10])
+
+    def test_old_preload_isnt_cancelled_on_a_restarted_engine(self):
+        """After a restart the new process numbers preloads from 1 again, so
+        cancelling an old id there would hit whatever has it (e.g. the
+        warmer's preload)."""
+        s = self.session()
+        video = s.video_files()[0]
+        s.select(video)
+        self.assertTrue(s.wait_idle())
+        self.assertIsNotNone(s._preload)
+        old = s._preload
+        kill(self.engine)
+        self.engine.ensure()  # started again by someone else (the warmer)
+        self.assertEqual(self.engine.generation, 2)
+        s.select(s.video_files()[1])  # (GUI thread: an episode switch)
+        self.assertTrue(s.wait_idle())
+        self.assertTrue(wait_until(s._reopen_done.is_set, 10))
+        self.assertEqual(calls(self.engine, "POST", f"/p/{old}/cancel"), [])
+
+    def test_select_and_prebuffer_status_dont_wait_for_the_engine(self):
+        """select(), prebuffer_status() and set_duration() run on the GUI
+        thread: they make no engine request there (one can take up to
+        REQUEST_TIMEOUT when the engine hangs)."""
+        s = self.session()
+        videos = s.video_files()
+        s.select(videos[0])
+        self.assertTrue(s.wait_idle())
+        self.assertTrue(wait_until(lambda: s.prebuffer_status()[2], 5))
+        old = s._preload
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        real = self.engine.request
+        on_gui_thread = []
+
+        def request(method, path, *args, **kwargs):
+            if threading.current_thread() is threading.main_thread():
+                on_gui_thread.append(path)
+            if "/preload" in path or "/readahead" in path or path.startswith("/p/"):
+                gate.wait(5)  # a hanging engine
+            return real(method, path, *args, **kwargs)
+
+        with mock.patch.object(self.engine, "request", request):
+            t = time.monotonic()
+            s.select(videos[1])
+            self.assertEqual(s.prebuffer_status(), (0, 0, False))  # (new file)
+            s.set_duration(1000)
+            self.assertLess(time.monotonic() - t, 0.5)
+            self.assertIs(s.file, videos[1])  # recorded at once
+            gate.set()
+            self.assertTrue(s.wait_idle())
+            self.assertTrue(wait_until(lambda: s.prebuffer_status()[2], 5))
+        self.assertEqual(on_gui_thread, [])
+        urgent = [
+            c[2]
+            for c in calls(self.engine, "POST", "/t/1/preload")
+            if not c[2]["background"]
+        ]
+        self.assertEqual(urgent[-1]["file"], videos[1].index)
+        self.assertTrue(calls(self.engine, "POST", f"/p/{old}/cancel"))
 
 
 class Opening(FakeEngineCase):
@@ -385,6 +471,247 @@ class Opening(FakeEngineCase):
         closes = [c for c in calls(self.engine, "POST", "/t/") if "/close" in c[1]]
         self.assertEqual(len(closes), opens)
         self.assertFalse((self.cache / f"{self.key}.go").exists())
+
+
+class NoBlockingOnTheEngine(FakeEngineCase):
+    """GUI-thread calls never wait for an engine request held under a lock or
+    for an engine start; transient open failures are retried; each reading
+    thread is a client of its own; the warmer's dropped torrents stay out of
+    the cache trimming until their close is done."""
+
+    def setUp(self):
+        super().setUp()
+        save_metadata(self.cache, self.info)
+
+    def blocking_open(self, gate, which=lambda torrent: True):
+        """go_engine.open_torrent, held at `gate` when which(torrent)."""
+        real = go_engine.open_torrent
+        held = threading.Event()
+
+        def open_torrent(engine, magnet, torrent):
+            if which(torrent):
+                held.set()
+                gate.wait(5)
+            return real(engine, magnet, torrent)
+
+        patcher = mock.patch.object(go_engine, "open_torrent", open_torrent)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return held
+
+    def test_close_doesnt_wait_for_the_open(self):
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        held = self.blocking_open(gate)
+        self.engine.ensure()
+        s = GoStreamSession(self.engine, self.magnet, self.cache)
+        self.assertTrue(held.wait(5))
+        t = time.monotonic()
+        s.close(delete_files=True)
+        self.assertLess(time.monotonic() - t, 0.5)
+        gate.set()
+        self.assertTrue(s._opened.wait(5))  # (set once the late close is done)
+        self.assertEqual(self.engine.request("GET", "/status")["open_handles"], 0)
+        self.assertFalse((self.cache / f"{self.key}.go").exists())
+
+    def test_close_during_the_torrent_handover_still_deletes(self):
+        """close(delete=True) while _add_torrent's extra handle is being opened:
+        returns at once, and the data is still deleted (ours is the last close)."""
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        held = self.blocking_open(gate, which=lambda torrent: torrent is not None)
+        (self.cache / ".meta" / f"{self.key}.torrent").unlink()  # opens by magnet
+
+        def fetch(url, magnet, cache_dir, key):
+            save_metadata(cache_dir, self.info)
+            return go_engine.saved_torrent(cache_dir / ".meta", key)
+
+        with mock.patch.object(go_engine, "fetch_torrent_bytes", fetch):
+            s = GoStreamSession(
+                self.engine, self.magnet, self.cache, torrent_url="https://nyaa.si/x"
+            )
+            self.assertTrue(held.wait(5))
+            t = time.monotonic()
+            s.close(delete_files=True)
+            self.assertLess(time.monotonic() - t, 0.5)
+            # Deferred to _add_torrent: the cache trimming keeps it meanwhile
+            entry = f"{self.key}.go"
+            self.assertEqual(self.engine.closing_cache_entries(), {entry})
+            gate.set()
+            self.assertTrue(
+                wait_until(
+                    lambda: self.engine.request("GET", "/status")["open_handles"] == 0,
+                    5,
+                )
+            )
+            self.assertTrue(
+                wait_until(lambda: not self.engine.closing_cache_entries(), 5)
+            )
+        closes = [c for c in calls(self.engine, "POST", "/t/") if "/close" in c[1]]
+        self.assertEqual([c[2] for c in closes], [{"delete": False}, {"delete": True}])
+        self.assertFalse((self.cache / f"{self.key}.go").exists())
+
+    def test_gui_calls_dont_start_the_engine_after_a_crash(self):
+        s = self.session()
+        video = s.video_files()[0]
+        s.select(video)
+        real = self.engine._launch
+
+        def slow_launch():
+            time.sleep(1.5)  # a slow handshake
+            return real()
+
+        with mock.patch.object(self.engine, "_launch", slow_launch):
+            kill(self.engine)
+            t = time.monotonic()
+            with self.assertRaises(go_engine.EngineRestartingError):
+                s.stream_url(client="player")
+            self.assertEqual(s.stats()["peers"], 0)
+            self.assertFalse(s.prebuffer_status()[2])
+            s.select(video)
+            self.assertLess(time.monotonic() - t, 1.0)
+            # Opened again in the background, the file set up again
+            self.assertTrue(wait_until(lambda: s.prebuffer_status()[2], 15))
+        self.assertEqual(self.engine.generation, 2)
+        self.assertIn("/stream/", s.stream_url(client="player"))
+        self.assertEqual(s.read(5, 5), self.source(video.path)[5:10])
+
+    def test_ensure_without_wait_during_a_start(self):
+        real = self.engine._launch
+        started = threading.Event()
+
+        def slow_launch():
+            started.set()
+            time.sleep(1.0)
+            return real()
+
+        with mock.patch.object(self.engine, "_launch", slow_launch):
+            starter = threading.Thread(target=self.engine.ensure)
+            starter.start()
+            self.assertTrue(started.wait(5))
+            t = time.monotonic()
+            with self.assertRaises(go_engine.EngineRestartingError):
+                self.engine.ensure(wait=False)
+            with self.assertRaises(go_engine.EngineRestartingError):
+                self.engine.request("GET", "/status", start=False)
+            self.assertLess(time.monotonic() - t, 0.5)
+            self.assertGreater(self.engine.ensure()[0], 0)  # waits for it
+            starter.join(5)
+        self.assertEqual(self.engine.generation, 1)
+
+    def test_open_is_retried_while_the_engine_restarts(self):
+        self.engine.ensure()
+        kill(self.engine)
+        # A start this soon after the last one is refused ("restarting")
+        with (
+            mock.patch.object(go_engine, "RESTART_EVERY", 1.0),
+            mock.patch.object(go_engine, "OPEN_RETRY_DELAYS", (0.3,) * 8),
+        ):
+            s = GoStreamSession(self.engine, self.magnet, self.cache)
+            self.addCleanup(s.close)
+            self.assertTrue(wait_until(s.has_metadata, 10), s.open_error)
+        self.assertEqual(s.open_error, "")
+        self.assertEqual(self.engine.generation, 2)
+
+    def test_open_error_once_the_retries_ran_out(self):
+        tries = []
+
+        def open_torrent(*args):
+            tries.append(1)
+            raise go_engine.EngineRestartingError("the torrent engine is starting")
+
+        with (
+            mock.patch.object(go_engine, "open_torrent", open_torrent),
+            mock.patch.object(go_engine, "OPEN_RETRY_DELAYS", (0.01, 0.01)),
+        ):
+            s = GoStreamSession(self.engine, self.magnet, self.cache)
+            self.addCleanup(s.close)
+            self.assertTrue(s._opened.wait(5))
+        self.assertEqual(len(tries), 3)
+        self.assertIn("starting", s.open_error)
+
+    def test_each_reading_thread_is_a_client_of_its_own(self):
+        s = self.session()
+        video = s.video_files()[0]
+        s.select(video)
+        results = []
+        both = threading.Barrier(2)  # both alive at once: two thread idents
+
+        def read():
+            both.wait(5)
+            results.append(s.read(0, 10))
+            both.wait(5)
+
+        threads = [threading.Thread(target=read) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual(results, [self.source(video.path)[:10]] * 2)
+        clients = {
+            c[1].partition("?client=")[2] for c in calls(self.engine, "GET", "/stream/")
+        }
+        self.assertEqual(len(clients), 2, clients)
+        self.assertTrue(all(c.startswith("read-") for c in clients), clients)
+
+    def test_dropped_warm_torrent_kept_until_its_close_is_done(self):
+        warmer = GoWarmer(self.engine, self.cache, lambda: MB, lambda: True)
+        self.addCleanup(warmer.close)
+        warmer.warm(self.magnet, None)
+        self.assertTrue(wait_until(lambda: self.key in warmer._pool, 10))
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        real = self.engine.request
+
+        def request(method, path, *args, **kwargs):
+            if path.endswith("/close"):
+                gate.wait(5)
+            return real(method, path, *args, **kwargs)
+
+        entry = f"{self.key}.go"
+        with mock.patch.object(self.engine, "request", request):
+            warmer.discard(self.magnet)
+            self.assertNotIn(self.key, warmer._pool)
+            time.sleep(0.2)
+            self.assertEqual(warmer.cache_entries(), {entry})  # still open there
+            gate.set()
+            self.assertTrue(wait_until(lambda: not warmer.cache_entries(), 5))
+        self.assertTrue(calls(self.engine, "POST", "/t/1/close"))
+
+    def test_late_close_keeps_the_cache_entry_until_done(self):
+        """close() while the open is on its way returns at once; the engine
+        closes (and deletes) it later. Until then its entry is in
+        closing_cache_entries() (MainWindow's prune keeps it: with the cache
+        off it would delete the folder the engine still has open), and once
+        done on_late_close_done is called (MainWindow prunes again)."""
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        held = self.blocking_open(gate)
+        done = []
+        self.engine.on_late_close_done = lambda: done.append(
+            self.engine.closing_cache_entries()
+        )
+        self.engine.ensure()
+        s = GoStreamSession(self.engine, self.magnet, self.cache)
+        self.assertTrue(held.wait(5))
+        s.close(delete_files=True)
+        entry = f"{self.key}.go"
+        self.assertEqual(self.engine.closing_cache_entries(), {entry})
+        time.sleep(0.2)
+        self.assertEqual(self.engine.closing_cache_entries(), {entry})
+        self.assertEqual(done, [])
+        gate.set()
+        self.assertTrue(wait_until(lambda: done, 5))
+        self.assertEqual(done, [set()])  # (released before the callback)
+        self.assertEqual(self.engine.closing_cache_entries(), set())
+        self.assertEqual(self.engine.request("GET", "/status")["open_handles"], 0)
+        self.assertFalse((self.cache / entry).exists())
+
+    def test_close_of_an_open_stream_isnt_late(self):
+        s = self.session()
+        s.close(delete_files=False)
+        self.assertEqual(self.engine.closing_cache_entries(), set())
+        self.assertFalse(s._late_close)
 
 
 class _StubEngine:
@@ -501,6 +828,7 @@ class Warming(FakeEngineCase):
         self.addCleanup(s.close)
         self.assertTrue(s.has_metadata())
         s.select(s.video_files()[1])
+        self.assertTrue(s.wait_idle())  # (the warm preload's cancel too)
         self.assertEqual(len(calls(self.engine, "POST", "/open")), 1)
         self.assertEqual(
             calls(self.engine, "POST", f"/p/{warm.preload}/cancel")[0][1],
@@ -560,6 +888,53 @@ class Warming(FakeEngineCase):
         self.wait_primed(self.key)
         self.assertEqual(self.warmer._pool[self.key].generation, 2)
 
+    def test_prime_skips_a_restarted_engine(self):
+        """A warm handle of an older engine process isn't primed: handles are
+        numbered per process, so its number may be another torrent's there."""
+        self.warmer.warm(self.magnet, None)
+        self.wait_primed(self.key)
+        warm = self.warmer._pool[self.key]
+        kill(self.engine)
+        self.engine.ensure()  # restarted: generation 2
+        warm.preload = None  # (as if it wasn't primed yet)
+        self.warmer._prime(self.key, warm)
+        self.assertIsNone(warm.preload)
+        self.assertFalse(warm.priming)
+        self.assertEqual(calls(self.engine, "GET", "/t/"), [])
+        self.assertEqual(calls(self.engine, "POST", "/t/"), [])
+
+
+class CacheTrimming(unittest.TestCase):
+    """MainWindow keeps the entries of late Go closes and prunes once done."""
+
+    def test_late_closes_are_kept_then_pruned(self):
+        from types import SimpleNamespace
+
+        from nyaatorrent.gui.main_window import MainWindow
+
+        engine = EngineProcess(Path(helpers.TEMP) / "never-started")
+        pruned = []
+        window = SimpleNamespace(
+            warmer=SimpleNamespace(cache_entries=lambda: {"warm.go"}),
+            engine=engine,
+            _player=None,
+            _closed=False,
+            _prune_stream_cache=lambda: pruned.append(
+                MainWindow._active_cache_entries(window)
+            ),
+        )
+        engine.on_late_close_done = lambda: MainWindow._on_late_close_done(window)
+        engine._closing_begin("late.go")
+        self.assertEqual(
+            MainWindow._active_cache_entries(window), {"warm.go", "late.go"}
+        )
+        engine._closing_end("late.go")
+        self.assertEqual(pruned, [{"warm.go"}])  # pruned again, without it
+        window._closed = True  # (closeEvent: no more prunes)
+        engine._closing_begin("late.go")
+        engine._closing_end("late.go")
+        self.assertEqual(len(pruned), 1)
+
 
 class _GoLikeStream:
     """What PlayerView sees of a GoStreamSession; never ready to play."""
@@ -579,6 +954,7 @@ class _GoLikeStream:
         self.closed = False
         self.closed_with = None
         self.clients = []  # stream_url's client arguments
+        self.restarting = False  # stream_url raises, as while the engine restarts
 
     def has_metadata(self):
         return not self.open_error
@@ -591,6 +967,8 @@ class _GoLikeStream:
 
     def stream_url(self, client=None):
         self.clients.append(client)
+        if self.restarting:
+            raise go_engine.EngineRestartingError("the torrent engine is restarting")
         url = f"http://127.0.0.1:1/token/stream/1/{self.file.index}/x.mkv"
         return url + (f"?client={client}" if client else "")
 
@@ -611,6 +989,21 @@ class _GoLikeStream:
 
     def close(self, delete_files=True):
         self.closed, self.closed_with = True, delete_files
+
+
+class _GoLikeBackgroundStream(_GoLikeStream):
+    """As GoStreamSession: select() never blocks, the status thread asks for
+    the prebuffer status (refresh_prebuffer_status)."""
+
+    background_requests = True
+
+    def __init__(self):
+        super().__init__()
+        self.refreshed_on = []  # threads refresh_prebuffer_status ran on
+
+    def refresh_prebuffer_status(self):
+        self.refreshed_on.append(threading.current_thread())
+        return self.prebuffer_status()
 
 
 class PlayerWithGoStream(unittest.TestCase):
@@ -670,6 +1063,36 @@ class PlayerWithGoStream(unittest.TestCase):
         self.assertEqual(stream.closed_with, True)
         self.assertEqual(self.errors, [], "\n".join(self.errors))
 
+    def test_episode_switch_doesnt_wait_for_the_status_thread(self):
+        """On a Go stream PlayerView._start doesn't take the status thread's
+        lock (held there across engine requests, up to REQUEST_TIMEOUT each)
+        and asks for the prebuffer status on that thread only."""
+        from helpers.qt import wait_for
+
+        from nyaatorrent.streaming.player import PLAYER_PAGE
+
+        stream = _GoLikeBackgroundStream()
+        v = self.view(stream)
+        self.assertTrue(wait_for(lambda: v.pages.currentIndex() == PLAYER_PAGE, 5))
+        held, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def hold():
+            with v._poller.lock:  # as if busy with a hanging engine request
+                held.set()
+                release.wait(10)
+
+        threading.Thread(target=hold, daemon=True).start()
+        self.assertTrue(held.wait(5))
+        t = time.monotonic()
+        v.play_episode("Show/2.mkv")
+        self.assertLess(time.monotonic() - t, 0.5)
+        self.assertIs(stream.file, stream.videos[1])
+        release.set()
+        self.assertTrue(wait_for(lambda: stream.refreshed_on, 5))
+        self.assertNotIn(threading.main_thread(), stream.refreshed_on)
+        self.assertEqual(self.errors, [], "\n".join(self.errors))
+
     def test_open_error_is_shown(self):
         from helpers.qt import wait_for
 
@@ -677,6 +1100,82 @@ class PlayerWithGoStream(unittest.TestCase):
         self.assertTrue(
             wait_for(lambda: "engine is missing" in v.loading_label.text(), 5)
         )
+
+    def waiting_view(self, cleanup=True):
+        """A PlayerView whose load found the engine restarting: it waits and
+        asks for the URL again every RECONNECT_DELAY_MS (50 ms here). The
+        player itself is never given a source."""
+        from helpers.qt import offscreen, wait_for
+
+        from nyaatorrent.streaming import player as player_mod
+        from nyaatorrent.streaming.player import PLAYER_PAGE, PlayerView
+
+        stream = _GoLikeStream()
+        if cleanup:
+            v = self.view(stream)
+        else:
+            v = PlayerView(stream, self.server, "Test", settings=self.settings)
+            offscreen(v).show()
+        self.assertTrue(wait_for(lambda: v.pages.currentIndex() == PLAYER_PAGE, 5))
+        patcher = mock.patch.object(player_mod, "RECONNECT_DELAY_MS", 50)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name in ("setSource", "play"):  # no real connection to port 1
+            p = mock.patch.object(v.player, name)
+            p.start()
+            self.addCleanup(p.stop)
+        stream.restarting = True
+        v._load_media(0)
+        self.assertEqual(v._playback_error, "Waiting for the torrent engine...")
+        return v, stream
+
+    def test_waits_for_a_restarting_engine_then_loads(self):
+        from helpers.qt import wait_for
+
+        v, stream = self.waiting_view()
+        v.player.setSource.assert_not_called()
+        asked = len(stream.clients)
+        self.assertTrue(wait_for(lambda: len(stream.clients) >= asked + 2, 5))
+        v.player.play.assert_not_called()  # still waiting, asked again
+        stream.restarting = False
+        self.assertTrue(wait_for(lambda: v.player.play.called, 5))
+        self.assertIsNone(v._playback_error)
+        self.assertTrue(v._url.endswith("/0/x.mkv?client=player"))
+        asked = len(stream.clients)
+        wait_for(lambda: False, 0.3)
+        self.assertEqual(len(stream.clients), asked)  # loaded: no more asking
+        self.assertEqual(self.errors, [], "\n".join(self.errors))
+
+    def test_engine_retry_ends_with_stop(self):
+        from helpers.qt import wait_for
+
+        v, stream = self.waiting_view()
+        self.assertTrue(v.stop())
+        asked = len(stream.clients)
+        wait_for(lambda: False, 0.4)
+        self.assertEqual(len(stream.clients), asked)
+        v.player.play.assert_not_called()
+        self.assertEqual(self.errors, [], "\n".join(self.errors))
+
+    def test_engine_retry_ends_with_the_deleted_player(self):
+        """Deleted while the retry is pending (without stop(), so only the
+        timer's tie to the widget ends it): it must not fire into it."""
+        import shiboken6
+        from helpers.qt import qt_warnings, wait_for
+        from PySide6.QtCore import QCoreApplication, QEvent
+
+        v, stream = self.waiting_view(cleanup=False)
+        poller = v._poller
+        self.addCleanup(poller.stop)
+        asked = len(stream.clients)
+        with qt_warnings() as warnings:
+            v.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            self.assertFalse(shiboken6.isValid(v))
+            wait_for(lambda: False, 0.4)
+        self.assertEqual(len(stream.clients), asked)
+        self.assertEqual(self.errors, [], "\n".join(self.errors))
+        self.assertEqual(warnings, [])
 
 
 # ── The real engine ───────────────────────────────────────────────────────────
@@ -748,6 +1247,41 @@ class RealEngine(unittest.TestCase):
         self.assertTrue(entry.is_dir())
         s.close(delete_files=True)
         self.assertTrue(wait_until(lambda: not entry.exists(), 15))
+
+    def test_whole_episode_counts_as_downloaded(self):
+        """file_bytes_completed counts hash-checked pieces only: it never
+        passes the file's size, and reaches it once the episode was read to
+        its end (its last piece is shared with the next file)."""
+        (self.cache / ".meta").mkdir(parents=True)
+        (self.cache / ".meta" / f"{self.seeder.info_hash}.torrent").write_bytes(
+            self.seeder.torrent_bytes
+        )
+        s = GoStreamSession(self.engine, self.magnet, self.cache, prebuffer=MB)
+        self.addCleanup(s.close)
+        self.assertTrue(wait_until(s.has_metadata, 20), s.open_error)
+        video = s.video_files()[0]
+        s.select(video)
+        self.assertTrue(
+            wait_until(lambda: s.prebuffer_status()[2], 60), s.check_health()
+        )
+        data = self.seeder.data(video.name)
+        self.assertEqual(len(data), video.size)
+        got = bytearray()
+        while len(got) < video.size:
+            chunk = s.read(len(got), MB)
+            self.assertTrue(chunk)
+            got += chunk
+        self.assertEqual(bytes(got), data)
+
+        def completed() -> int:
+            path = f"/t/{s._handle}/stats?file={video.index}"
+            return self.engine.request("GET", path)["file_bytes_completed"]
+
+        self.assertTrue(wait_until(lambda: completed() >= video.size, 30), completed())
+        self.assertEqual(completed(), video.size)
+        self.assertEqual(s.stats()["downloaded_pct"], 100.0)
+        s._next_health_check = 0.0
+        self.assertEqual(s.check_health(), "")
 
     def test_warm_then_watch(self):
         warmer = GoWarmer(self.engine, self.cache, lambda: MB, lambda: True)

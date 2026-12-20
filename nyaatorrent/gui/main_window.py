@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QStringListModel, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, QStringListModel, Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QIcon
 from PySide6.QtWidgets import (
     QApplication,
@@ -134,6 +134,10 @@ class ActiveDownload:
 
 
 class MainWindow(QMainWindow):
+    # A Go stream's late close is done (emitted on the closing thread, so
+    # queued to the GUI thread): what it left in the stream cache can go
+    _late_close_done = Signal()
+
     def __init__(self) -> None:
         super().__init__()
         self.settings = load_settings()
@@ -177,6 +181,9 @@ class MainWindow(QMainWindow):
         self.engine: EngineProcess | None = (
             EngineProcess(STREAM_CACHE_DIR) if engine_exe() is not None else None
         )
+        if self.engine is not None:
+            self._late_close_done.connect(self._on_late_close_done)
+            self.engine.on_late_close_done = self._emit_late_close_done
         # Gets a torrent ready while you look at it, so Watch starts at once
         prebuffer = lambda: buffer_bytes(self.settings["buffer_size"])  # noqa: E731
         enabled = lambda: bool(self.settings.get("prewarm_torrents", True))  # noqa: E731
@@ -726,6 +733,10 @@ class MainWindow(QMainWindow):
     def _active_cache_entries(self) -> set[str]:
         # Warm torrents write into the cache folder too: leave them alone
         keep = self.warmer.cache_entries()
+        if self.engine is not None:
+            # Go streams closed while their open was on its way: the engine
+            # still has their data open until that close is done
+            keep |= self.engine.closing_cache_entries()
         if self._player is not None:
             if entry := self._player.cache_entry():
                 keep.add(entry)  # (a Go stream's "<info hash>.go" folder too)
@@ -743,6 +754,19 @@ class MainWindow(QMainWindow):
         limit = cache_limit_bytes(self.settings["cache_size"])
         prune_cache(STREAM_CACHE_DIR, limit, keep=self._active_cache_entries())
         self._update_cache_usage()
+
+    def _emit_late_close_done(self) -> None:
+        """EngineProcess.on_late_close_done (called on the closing thread)."""
+        try:
+            self._late_close_done.emit()
+        except RuntimeError:
+            pass  # the window is already deleted (the app is closing)
+
+    def _on_late_close_done(self) -> None:
+        """A Go stream closed while its open was on its way is closed on the
+        engine now: its data was kept by the last prune, trim it now."""
+        if not self._closed:
+            self._prune_stream_cache()
 
     def _clear_stream_cache(self) -> None:
         prune_cache(STREAM_CACHE_DIR, 0, keep=self._active_cache_entries())
@@ -1562,6 +1586,8 @@ class MainWindow(QMainWindow):
             return
         self._closed = True
         self._warm_timer.stop()  # no more maintain() on a closed warmer
+        if self.engine is not None:
+            self.engine.on_late_close_done = None
         if self._stream_server:
             self._stream_server.shutdown()
         self.warmer.close()

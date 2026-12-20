@@ -444,11 +444,15 @@ class StreamSession(
     }
 
     /** Turn the read-ahead time into bytes using the episode's bitrate. */
-    override fun setDuration(durationMs: Long) {
-        val video = file ?: return
+    override fun setDuration(video: VideoFile, durationMs: Long) {
         if (durationMs <= 0) return
-        val bytesPerSecond = video.size / (durationMs / 1000.0)
-        readAhead = maxOf(READ_AHEAD, 3 * prebuffer, (bytesPerSecond * readAheadSeconds).toLong())
+        // Under stateLock, as select() sets the file: only for the episode still selected
+        synchronized(stateLock) {
+            val current = file ?: return
+            if (current.index != video.index) return
+            val bytesPerSecond = current.size / (durationMs / 1000.0)
+            readAhead = maxOf(READ_AHEAD, 3 * prebuffer, (bytesPerSecond * readAheadSeconds).toLong())
+        }
     }
 
     /**

@@ -41,8 +41,13 @@ interface StreamingSession {
     /** Fetch the start and end of [video] (the next episode) behind the playing one. Cheap to repeat. */
     fun prefetch(video: VideoFile)
 
-    /** The player learned the duration: the read-ahead follows the bitrate. */
-    fun setDuration(durationMs: Long)
+    /**
+     * The player learned [video]'s duration: the read-ahead follows the
+     * bitrate. Ignored unless [video] (compared by index) is still the selected
+     * file, checked under the same lock as [select]: a late duration of the
+     * previous episode never lands on the next one.
+     */
+    fun setDuration(video: VideoFile, durationMs: Long)
 
     /**
      * The player is (or no longer is) buffering while it should play: a hint

@@ -84,7 +84,8 @@ class PlayerController(
     /** Whether the track choice above already saw the subtitle tracks (see onTracksChanged). */
     private var textTracksApplied = false
     private var durationSent = false
-    private var released = false
+    /** Written on main (release), read on IO too (sendDuration, the exception handler). */
+    @Volatile private var released = false
     /** Episode asked for (see [playEpisode]) before the file list arrived. */
     private var requestedEpisode: String? = null
 
@@ -167,14 +168,16 @@ class PlayerController(
 
     /**
      * Tell the source the playing episode's duration (its read-ahead follows
-     * the bitrate). An engine call: off the main thread, and only while that
-     * episode still plays (the session ignores it once closed).
+     * the bitrate). An engine call: off the main thread. The session applies
+     * it only while [video] is still its selected file (checked under its own
+     * lock, so a switch to the next episode in between can't get this one's
+     * duration), and ignores it once closed.
      */
     private fun sendDuration(durationMs: Long) {
         val video = _state.value.current ?: return
         scope.launch {
             withContext(Dispatchers.IO) {
-                if (!released && _state.value.current == video) runCatching { source.setDuration(durationMs) }
+                if (!released) runCatching { source.setDuration(video, durationMs) }
             }
         }
     }

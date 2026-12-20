@@ -39,13 +39,19 @@ class TorrentWarmer(
     /** Whether [key]'s torrent is a download (DownloadManager.handleFor). */
     private val isDownload: (String) -> Boolean,
 ) {
-    private class Warm(val session: GoStreamSession, var touched: Long, val episodeHint: String?) {
+    private class Warm(
+        val key: String,
+        val session: GoStreamSession,
+        var touched: Long,
+        val episodeHint: String?,
+    ) {
         @Volatile var primed = false
         /**
          * The stream that took this torrent over closed with its data deleted
          * (stream cache off): this session closes the same way. The library
          * deletes only when the last session of a torrent closes, so whichever
-         * of the two closes last does it.
+         * of the two closes last does it. Set under the warmer's lock while the
+         * session is in [taken] or [closingTaken] (see [closeTaken]).
          */
         @Volatile var deleteData = false
     }
@@ -63,6 +69,16 @@ class TorrentWarmer(
     private val streaming = HashSet<String>()
     /** Warm sessions a stream took over, until [TAKE_GRACE_MS] closes them: their data stays out of trimming. */
     private val taken = HashMap<String, Warm>()
+    /** Taken-over sessions [closeTaken] is closing right now: a late [release] still reaches them. */
+    private val closingTaken = HashSet<Warm>()
+    /**
+     * Torrents [discard] dropped because a download of them is being added:
+     * not warmed again until the download manager knows the download
+     * ([isDownload] then refuses it). Covers the gap between discard() and the
+     * download's handle being registered (DownloadManager adds it in the
+     * background, after waiting for an earlier copy to leave).
+     */
+    private val downloading = ExpiringKeys(DOWNLOAD_HOLD_MS)
 
     init {
         // Preload torrents whose file list just arrived; drop idle ones
@@ -79,7 +95,8 @@ class TorrentWarmer(
         if (!enabled() || result.magnet.isBlank()) return
         val key = result.key
         synchronized(this) {
-            if (key in streaming) return
+            // A download of it is being added (see discard)
+            if (key in streaming || downloading.contains(key, now())) return
             pool[key]?.let {
                 it.touched = now()
                 return
@@ -92,28 +109,33 @@ class TorrentWarmer(
                 // The .torrent, saved where the engine looks for it: no metadata fetch from peers
                 runCatching { EpisodeList.fetchTorrent(result, metaDir) }
                 val session = streams.open(result.magnet, prebufferBytes(), readAheadSeconds())
-                val warm = Warm(session, now(), episodeHint)
-                // Again: a download may have started while the torrent opened. Before the
-                // lock: it asks the download manager
-                val download = isDownload(key)
-                val evicted = synchronized(this@TorrentWarmer) {
-                    val dropped = discarded.remove(key)
-                    if (download || dropped || key in streaming || key in pool || !enabled()) {
-                        null
-                    } else {
-                        pool[key] = warm
-                        evictOverLimit()
+                // From here on the session is pooled or closed, whatever throws
+                var pooled = false
+                try {
+                    val warm = Warm(key, session, now(), episodeHint)
+                    // Again: a download may have started while the torrent opened. Before the
+                    // lock: it asks the download manager
+                    val download = isDownload(key)
+                    val evicted = synchronized(this@TorrentWarmer) {
+                        val dropped = discarded.remove(key) || downloading.contains(key, now())
+                        if (download || dropped || key in streaming || key in pool || !enabled()) {
+                            null
+                        } else {
+                            pool[key] = warm
+                            pooled = true
+                            evictOverLimit()
+                        }
                     }
+                    // Null: a stream took it over meanwhile (it opened its own session), a
+                    // download of it started, or warming was turned off (closed below)
+                    if (evicted != null) {
+                        evicted.forEach { closeKeepingData(it.session) }
+                        // Usually the file list isn't known yet: maintain() tries again
+                        prime(listOf(warm))
+                    }
+                } finally {
+                    if (!pooled) closeKeepingData(session)
                 }
-                if (evicted == null) {
-                    // A stream took it over meanwhile (it opened its own session), a download
-                    // of it started, or warming was turned off
-                    closeKeepingData(session)
-                    return@launch
-                }
-                evicted.forEach { closeKeepingData(it.session) }
-                // Usually the file list isn't known yet: maintain() tries again
-                prime(listOf(warm))
             } finally {
                 synchronized(this@TorrentWarmer) {
                     pending.remove(key)
@@ -129,15 +151,20 @@ class TorrentWarmer(
         pool.remove(key)?.let { warm ->
             // The stream opens its own session on this torrent: close the warm one
             // only after that, so the torrent (and its peers) never leaves the engine
-            taken.remove(key)?.let { old -> scope.launch { closeTaken(old) } }
+            taken.remove(key)?.let { old ->
+                closingTaken += old
+                scope.launch { closeTaken(old) }
+            }
             taken[key] = warm
             scope.launch {
                 delay(TAKE_GRACE_MS)
-                synchronized(this@TorrentWarmer) {
-                    if (taken[key] === warm) taken.remove(key)
-                    Unit
+                val mine = synchronized(this@TorrentWarmer) {
+                    // Moved to closingTaken in the same step: a release() from now on
+                    // still marks it (see closeTaken)
+                    (taken[key] === warm).also { if (it) { taken.remove(key); closingTaken += warm } }
                 }
-                closeTaken(warm)
+                // Not ours any more: a newer take() replaced it and closes it
+                if (mine) closeTaken(warm)
             }
         }
         streaming += key
@@ -146,18 +173,25 @@ class TorrentWarmer(
     /**
      * The stream of [key] ended (or failed to start): it may be warmed again.
      * [deleteData]: the stream closes deleting its data (stream cache off); the
-     * warm session it took over, if still open, then deletes it too when it
-     * closes (see [Warm.deleteData]). No engine call: any thread.
+     * warm session it took over, if still open or closing, then deletes it too
+     * (see [Warm.deleteData], [closeTaken]). No engine call: any thread.
      */
     @Synchronized
     fun release(key: String, deleteData: Boolean = false) {
         streaming -= key
-        if (deleteData) taken[key]?.deleteData = true
+        if (!deleteData) return
+        taken[key]?.deleteData = true
+        closingTaken.forEach { if (it.key == key) it.deleteData = true }
     }
 
-    /** Drop [key]'s warm torrent (a download of it is being added). Blocking: off the main thread. */
+    /**
+     * Drop [key]'s warm torrent (a download of it is being added). Blocking: off
+     * the main thread. [key] is not warmed again for [DOWNLOAD_HOLD_MS]: by then
+     * the download manager knows the download, and [isDownload] refuses it.
+     */
     fun discard(key: String) {
         val warm = synchronized(this) {
+            downloading.add(key, now())
             // Still opening: close it when it's open instead of keeping it warm
             if (key in pending) discarded += key
             pool.remove(key)
@@ -167,7 +201,7 @@ class TorrentWarmer(
 
     /** Names in the stream folder used by warm torrents and the ones streams took over (keep them when trimming). */
     fun cacheEntries(): Set<String> {
-        val sessions = synchronized(this) { (pool.values + taken.values).map { it.session } }
+        val sessions = synchronized(this) { (pool.values + taken.values + closingTaken).map { it.session } }
         return sessions.flatMap { s -> runCatching { s.cacheEntries() }.getOrDefault(emptySet()) }.toSet()
     }
 
@@ -210,10 +244,32 @@ class TorrentWarmer(
         return evicted
     }
 
-    /** Close a warm session a stream took over: as that stream asked (see [release]). */
+    /**
+     * Close a warm session a stream took over (the caller moved it from
+     * [taken] to [closingTaken] under the lock): as that stream asked (see
+     * [release]).
+     *
+     * A release(deleteData = true) can land while this close is under way, after
+     * the flag was read. The stream then closes deleting too, but the library
+     * deletes only when the torrent's last session closes, and if that was this
+     * one (closed keeping the data) nothing would delete it. So such a late
+     * request opens the torrent once more and closes it deleting: if that is the
+     * last session the data goes now; if the stream is still open, the stream
+     * is the last and deletes it.
+     */
     private fun closeTaken(warm: Warm) {
-        runCatching { warm.session.close(deleteFiles = warm.deleteData) }
+        val deleting = warm.deleteData
+        runCatching { warm.session.close(deleteFiles = deleting) }
             .onFailure { Log.w(TAG, "Closing a warm torrent failed", it) }
+        val late = synchronized(this) {
+            closingTaken -= warm
+            warm.deleteData && !deleting
+        }
+        if (late) {
+            runCatching {
+                streams.open(warm.session.magnet, prebufferBytes(), readAheadSeconds()).close(deleteFiles = true)
+            }.onFailure { Log.w(TAG, "Deleting a warm torrent's data failed", it) }
+        }
     }
 
     /** Close a warm session; its data stays in the stream cache (trimmed with it). */
@@ -230,5 +286,32 @@ class TorrentWarmer(
         const val MAINTAIN_MS = 2_000L
         /** How long a warm session stays open after a stream took its torrent over. */
         const val TAKE_GRACE_MS = 15_000L
+        /**
+         * How long a discarded torrent isn't warmed (a download of it is being
+         * added): well past the few seconds DownloadManager takes to register it.
+         */
+        const val DOWNLOAD_HOLD_MS = 60_000L
+    }
+}
+
+/**
+ * Keys that count as present for [ttlMs] after [add]; a repeated add extends
+ * it. Plain values, not thread-safe: the caller locks. [now] in ms, any clock
+ * as long as one instance always gets the same one.
+ */
+internal class ExpiringKeys(private val ttlMs: Long) {
+    private val until = HashMap<String, Long>()
+
+    fun add(key: String, now: Long) {
+        // Expired ones go here: the map never grows past the keys of the last [ttlMs]
+        until.values.removeAll { it <= now }
+        until[key] = now + ttlMs
+    }
+
+    fun contains(key: String, now: Long): Boolean {
+        val end = until[key] ?: return false
+        if (now < end) return true
+        until.remove(key)
+        return false
     }
 }

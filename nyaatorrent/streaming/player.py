@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 from typing import Any
@@ -222,13 +223,18 @@ class _StatusPoller:
     session (a recheck, a big removal) can keep that waiting for a while: on
     the GUI thread that froze the player twice a second. PlayerView sets
     what it wants (generation, want_prebuffer, prefetch) and reads `status`.
-    Calls that change the stream (check_health, prefetch) hold `lock`, which
-    PlayerView also holds around StreamSession.select().
+    On libtorrent, calls that change the stream (check_health, prefetch)
+    hold `lock`, which PlayerView also holds around StreamSession.select()
+    (local and quick). The Go engine's stream (`background_requests`) needs
+    no lock: its select() only records the choice (its requests go out on a
+    thread of their own), and its calls here are engine requests that may
+    take up to a timeout, which the GUI thread must never wait for.
     """
 
     def __init__(self, stream: StreamSession) -> None:
         self._stream = stream
         self.lock = threading.Lock()
+        self._locked = not getattr(stream, "background_requests", False)
         self.status: _Status | None = None
         self.generation = 0
         self.want_prebuffer = False
@@ -243,6 +249,11 @@ class _StatusPoller:
     def wake(self) -> None:
         """Collect now instead of at the next interval."""
         self._wake.set()
+
+    def locked(self) -> AbstractContextManager:
+        """`lock` around calls that change the stream (libtorrent), or nothing
+        (the Go engine: see the class docstring)."""
+        return self.lock if self._locked else nullcontext()
 
     def stop(self) -> None:
         """Stop and wait (briefly) for a call in progress: the stream is
@@ -273,14 +284,20 @@ class _StatusPoller:
         if stream.file is None:
             self.status = _Status(generation, has_metadata=True)
             return
-        with self.lock:
+        with self.locked():
             if self._stop.is_set():
                 return
             problem = stream.check_health()
             target = self.prefetch
-            if target is not None:
+            # (unlocked: an episode switched meanwhile wants no old prefetch)
+            if target is not None and self.generation == generation:
                 stream.prefetch(target)  # sets its deadlines again now and then
-        prebuffer = stream.prebuffer_status() if self.want_prebuffer else None
+        prebuffer = None
+        if self.want_prebuffer:
+            # The Go engine's prebuffer_status() only reports the last status
+            # asked (it's called on the GUI thread): ask for it here
+            refresh = getattr(stream, "refresh_prebuffer_status", None)
+            prebuffer = refresh() if refresh is not None else stream.prebuffer_status()
         self.status = _Status(generation, True, stream.stats(), prebuffer, problem)
 
 
@@ -718,7 +735,10 @@ class PlayerView(QWidget):
         if self._poller is None:
             self.stream.select(video, fraction)
         else:
-            with self._poller.lock:  # not while it checks or preloads
+            # libtorrent: not while it checks or preloads. The Go engine's
+            # select() never blocks: no lock, which its status thread may
+            # hold across engine requests (see _StatusPoller)
+            with self._poller.locked():
                 self._poller.prefetch = None
                 self._poller.want_prebuffer = True
                 self.stream.select(video, fraction)
@@ -738,7 +758,9 @@ class PlayerView(QWidget):
         self._stalled = False
         self._stall_position = -1
         # Once right away, so a warm or cached episode starts without waiting
-        # for the next status
+        # for the next status (the Go engine's stream makes no request here:
+        # it knows nothing yet about a file just selected, and the status
+        # thread, woken below, asks for it)
         try:
             ready = self.stream.prebuffer_status()
         except RuntimeError:  # the torrent went away meanwhile

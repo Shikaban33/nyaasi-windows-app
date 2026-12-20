@@ -229,11 +229,47 @@ class GoStreamEngineTest {
     }
 
     @Test
+    fun aReadNeverGoesOnWithAnotherFilesReader() {
+        // Every combination: a read carries on only on its own file, and only with a newly published reader
+        for (read in 0..3) for (selected in listOf<Int?>(null, 0, 1, 2, 3)) for (swapped in listOf(false, true)) {
+            val result = goAfterReaderClosed(read, selected, swapped)
+            val what = "read=$read selected=$selected swapped=$swapped"
+            assertEquals(what, selected == read && swapped, result == GoReadRetry.RETRY)
+            assertEquals(what, selected != null && selected != read, result == GoReadRetry.EPISODE_CHANGED)
+        }
+    }
+
+    @Test
+    fun aPlayerThatStopsWaitingStartsTheStallGraceOver() {
+        // VLC buffering, then playing from its buffer (or paused), then buffering again:
+        // the grace counts from the second wait, not from the first
+        val watch = GoStallWatch(graceMs = 15_000, reannounceEveryMs = 30_000)
+        fun check(now: Long, waiting: Boolean) = watch.check(
+            now, peers = 2, speed = 0, bytesDone = 100, complete = false,
+            wantsData = goWantsData(now, readSince = 0, readWaitMs = 1_000, startPending = false, playerWaiting = waiting),
+        )
+        assertEquals(GoHealth("", false), check(0, waiting = true))
+        assertEquals(GoHealth("", false), check(10_000, waiting = false))
+        assertEquals(GoHealth("", false), check(20_000, waiting = true))
+        assertEquals(GoHealth("", false), check(34_999, waiting = true))
+        assertEquals(GoHealth("peers send no data, looking for more", true), check(35_000, waiting = true))
+    }
+
+    @Test
     fun stallWatchStartsOverForANewFile() {
         val watch = GoStallWatch(graceMs = 15_000, reannounceEveryMs = 30_000)
         watch.check(0, 0, 0, 0, wantsData = true, complete = false)
         assertEquals("no peers, looking for more", watch.check(20_000, 0, 0, 0, wantsData = true, complete = false).problem)
         watch.reset()
         assertEquals("no peers yet", watch.check(21_000, 0, 0, 0, wantsData = true, complete = false).problem)
+    }
+
+    @Test
+    fun aDurationOnlySetsTheReadAheadOfItsOwnFile() {
+        assertTrue(goDurationApplies(forIndex = 3, selectedIndex = 3))
+        // The previous episode's duration, arriving after the switch to the next one
+        assertFalse(goDurationApplies(forIndex = 3, selectedIndex = 4))
+        // Nothing selected (yet, or any more)
+        assertFalse(goDurationApplies(forIndex = 3, selectedIndex = null))
     }
 }
