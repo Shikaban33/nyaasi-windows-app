@@ -107,6 +107,7 @@ make run          # or: uv run nyaatorrent
 | `make sync` | Update dependencies after pulling new changes |
 | `make build` | Build the standalone executable with PyInstaller |
 | `make fix` | Format and lint all code with ruff |
+| `make test` | Run the fast test suite (`make test_slow` adds the integration tests) |
 | `make clean` | Remove build artifacts |
 
 ## Building the Executable
@@ -130,9 +131,13 @@ nyaasi-windows-app/
 │   ├── app.py                   # Entry point (creates the Qt app and window)
 │   ├── assets/                  # App icon
 │   ├── streaming/               # "Watch while downloading"
-│   │   ├── engine.py            # Downloads the video in playback order
+│   │   ├── go_engine.py         # Streams through the Go torrent engine sidecar
+│   │   ├── engine.py            # libtorrent streaming (used when the Go engine is missing)
+│   │   ├── warmup.py            # Gets torrents ready to play before Watch
+│   │   ├── episodes.py          # Episode lists of batch torrents
 │   │   ├── server.py            # Local HTTP server that feeds the player
 │   │   ├── player.py            # Built-in player page
+│   │   ├── vlc_backend.py       # VLC engine for the built-in player
 │   │   ├── overlay.py           # On-screen messages and fullscreen control bar
 │   │   ├── cache.py             # Keeps recently watched episodes on disk
 │   │   ├── local.py             # Plays already-downloaded files
@@ -150,13 +155,18 @@ nyaasi-windows-app/
 │       ├── home_page.py         # Trending / seasonal poster rows
 │       ├── anime_details.py     # Expandable show details in result cards
 │       ├── widgets.py           # Result cards and download rows
+│       ├── episode_list.py      # Episode picker for batch torrents
+│       ├── easter_egg.py        # A little secret
 │       ├── task_manager.py      # Background jobs on Qt thread pools
 │       ├── settings.py          # Settings/search history files and defaults
 │       ├── smooth_scroll.py     # Smooth mouse-wheel scrolling
 │       ├── styles.py            # Colors and stylesheet
 │       └── utils.py             # Formatting and parsing helpers
 ├── scripts/
-│   └── build_exe.py             # PyInstaller build script
+│   ├── build_exe.py             # PyInstaller build script
+│   └── fetch_vlc.py             # Downloads libVLC into vendor/vlc
+├── tests/                       # unittest suites (see tests/README.md)
+├── nyaaandroidtorrent/          # The Android app (Kotlin/Compose)
 ├── docs/images/                 # Screenshots for README
 ├── Makefile                     # Common development tasks
 ├── pyproject.toml               # Dependencies, metadata and tool config

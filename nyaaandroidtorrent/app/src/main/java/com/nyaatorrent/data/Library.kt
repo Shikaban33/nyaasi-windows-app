@@ -55,8 +55,6 @@ class Library(context: Context) {
         }
     }
 
-    fun isFavorite(key: String) = _favorites.value.any { it.key == key }
-
     fun toggleFavorite(result: SearchResult) {
         _favorites.update { list ->
             if (list.any { it.key == result.key }) list.filterNot { it.key == result.key }

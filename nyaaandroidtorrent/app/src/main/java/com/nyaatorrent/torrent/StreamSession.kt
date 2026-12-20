@@ -767,17 +767,6 @@ class StreamSession(
                 .map { VideoFile(it, files.filePath(it), files.fileSize(it)) }
                 .let(::sortEpisodes)
         }
-        /**
-         * Files (not [video], pad or empty files) that share [video]'s first or
-         * last piece: the ones whose data would land in libtorrent's ".parts" file.
-         */
-        fun boundaryNeighbours(info: TorrentInfo, video: VideoFile): Set<Int> {
-            if (video.size <= 0) return emptySet()
-            val first = info.mapFile(video.index, 0, 1).piece()
-            val last = info.mapFile(video.index, video.size - 1, 1).piece()
-            return filesTouching(info, listOf(first, last)) - video.index
-        }
-
         /** Files holding any byte of [pieces] (pad and empty files skipped). */
         fun filesTouching(info: TorrentInfo, pieces: Collection<Int>): Set<Int> {
             val fs = info.files()

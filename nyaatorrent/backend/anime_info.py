@@ -6,17 +6,21 @@ title is sent.
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import hashlib
 import html
 import json
+import os
 import re
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
+from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from functools import lru_cache
 from pathlib import Path
 
 ANILIST_URL = "https://graphql.anilist.co"
@@ -28,6 +32,14 @@ USER_AGENT = "NyaaTorrent"
 # AniList allows roughly 30-90 requests a minute; past that it answers 429
 RATE_LIMIT_RETRIES = 2
 MAX_RETRY_WAIT = 10  # seconds; longer waits are reported instead
+# After AniList gave up on us (429), every request fails fast for this long
+# instead of asking again: a search shows up to 50 cards, and each asking
+# AniList anyway only keeps it refusing
+RATE_LIMIT_COOLDOWN = 30  # seconds (longer if AniList's Retry-After says so)
+MAX_RATE_LIMIT_COOLDOWN = 300  # seconds
+# A failed lookup or download (network down, AniList busy) is answered from
+# memory for this long, so the other cards of the same show don't all retry it
+ERROR_TTL = 30  # seconds
 
 
 class RateLimitedError(OSError):
@@ -138,7 +150,24 @@ def _clean_synopsis(text: str | None) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
+_now = time.monotonic  # the clock of the cooldowns (tests replace it)
+_busy_lock = threading.Lock()
+_busy_until = 0.0  # _now() until which AniList is not asked
+
+
+def _rate_limited(wait: float) -> RateLimitedError:
+    """Remember that AniList refused us, so nobody asks it again for a while."""
+    global _busy_until
+    pause = min(max(wait, RATE_LIMIT_COOLDOWN), MAX_RATE_LIMIT_COOLDOWN)
+    with _busy_lock:
+        _busy_until = max(_busy_until, _now() + pause)
+    return RateLimitedError()
+
+
 def _post(query: str, variables: dict) -> dict:
+    with _busy_lock:
+        if _now() < _busy_until:
+            raise RateLimitedError()  # still cooling down after a 429
     body = json.dumps({"query": query, "variables": variables}).encode()
     request = urllib.request.Request(
         ANILIST_URL,
@@ -158,9 +187,9 @@ def _post(query: str, variables: dict) -> dict:
                 raise
             wait = _retry_after(exc, default=2 * (attempt + 1))
             if attempt == RATE_LIMIT_RETRIES or wait > MAX_RETRY_WAIT:
-                raise RateLimitedError() from exc
+                raise _rate_limited(wait) from exc
             time.sleep(wait)  # runs on a worker thread, never the GUI
-    raise RateLimitedError()
+    raise _rate_limited(RATE_LIMIT_COOLDOWN)
 
 
 def _retry_after(error: urllib.error.HTTPError, default: int) -> int:
@@ -170,12 +199,117 @@ def _retry_after(error: urllib.error.HTTPError, default: int) -> int:
         return default
 
 
-@lru_cache(maxsize=128)
-def fetch_anime_info(title: str) -> AnimeInfo | None:
+# ── Caching: one request per show / per image ────────────────────────────────
+
+
+class _Flight:
+    """One request in progress; the callers that join it wait for `done`."""
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.value: object = None
+        self.error: BaseException | None = None
+
+
+class _SingleFlight[T]:
+    """Results by key, each computed once even when many threads ask at once.
+
+    lru_cache alone isn't enough: callers asking for the same key at the same
+    moment all miss and all send the request. Here the first caller computes
+    the result while the others wait for it and share it - "nothing found"
+    (None) included. A failure is shared with the callers waiting for it and
+    remembered for `error_ttl` seconds; after that the next caller tries again.
+    """
+
+    def __init__(self, maxsize: int, error_ttl: float = ERROR_TTL) -> None:
+        self._maxsize = maxsize
+        self._error_ttl = error_ttl
+        self._lock = threading.Lock()
+        self._results: OrderedDict[str, T] = OrderedDict()
+        self._errors: dict[str, tuple[float, Exception]] = {}
+        self._flights: dict[str, _Flight] = {}
+
+    def get(self, key: str, compute: Callable[[], T], retry_errors: bool = False) -> T:
+        with self._lock:
+            if key in self._results:
+                self._results.move_to_end(key)
+                return self._results[key]
+            failed = self._errors.get(key)
+            if failed is not None:
+                if retry_errors or _now() >= failed[0]:
+                    del self._errors[key]
+                else:
+                    raise failed[1]
+            flight = self._flights.get(key)
+            leader = flight is None
+            if leader:
+                flight = self._flights[key] = _Flight()
+        if not leader:
+            # The lock is not held here: the leader needs it to finish
+            flight.done.wait()
+            if flight.error is not None:
+                raise flight.error
+            return flight.value  # type: ignore[return-value]
+        try:
+            value = compute()
+        except BaseException as exc:
+            flight.error = exc
+            with self._lock:
+                del self._flights[key]
+                if isinstance(exc, Exception):
+                    self._errors[key] = (_now() + self._error_ttl, exc)
+            flight.done.set()
+            raise
+        flight.value = value
+        with self._lock:
+            del self._flights[key]
+            self._results[key] = value
+            while len(self._results) > self._maxsize:
+                self._results.popitem(last=False)
+        flight.done.set()
+        return value
+
+    def clear(self) -> None:
+        with self._lock:
+            self._results.clear()
+            self._errors.clear()
+
+
+_info_cache: _SingleFlight[AnimeInfo | None] = _SingleFlight(maxsize=256)
+_image_cache: _SingleFlight[bytes] = _SingleFlight(maxsize=256)
+
+
+def show_key(title: str) -> str:
+    """The cache key of a show title: case, punctuation and spacing don't
+    matter ("One Piece", "one.piece", "ONE PIECE " are the same show)."""
+    return " ".join(re.sub(r"[\W_]+", " ", title.casefold()).split())
+
+
+def clear_caches() -> None:
+    """Forget remembered lookups, images and AniList's rate limit (tests)."""
+    global _busy_until
+    _info_cache.clear()
+    _image_cache.clear()
+    with _busy_lock:
+        _busy_until = 0.0
+
+
+def fetch_anime_info(title: str, retry_errors: bool = False) -> AnimeInfo | None:
     """Look `title` up on AniList. None if nothing matches.
+
+    Each show is asked once per run, however many cards (episodes, release
+    groups, resolutions...) ask for it at once; their titles are compared by
+    show_key(). A recent failure is raised again without asking AniList,
+    unless `retry_errors` (the user asked again).
 
     Raises OSError on network problems.
     """
+    title = title.strip()
+    key = show_key(title) or title
+    return _info_cache.get(key, lambda: _lookup(title), retry_errors)
+
+
+def _lookup(title: str) -> AnimeInfo | None:
     try:
         data = _post(_QUERY, {"search": title})
     except urllib.error.HTTPError as exc:
@@ -220,13 +354,25 @@ def fetch_anime_info(title: str) -> AnimeInfo | None:
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # covers are a few hundred KB
 
 
-@lru_cache(maxsize=256)
 def fetch_image(url: str) -> bytes:
-    """Image bytes, from the disk cache when possible."""
+    """Image bytes, from the disk cache when possible.
+
+    Downloaded once per run, however many callers ask for it at once.
+    """
+    return _image_cache.get(url, lambda: _load_image(url))
+
+
+def _image_path(url: str) -> Path:
     suffix = Path(url.split("?")[0]).suffix[:5] or ".img"
-    cached = IMAGE_CACHE_DIR / (hashlib.sha1(url.encode()).hexdigest() + suffix)
+    return IMAGE_CACHE_DIR / (hashlib.sha1(url.encode()).hexdigest() + suffix)
+
+
+def _load_image(url: str) -> bytes:
+    cached = _image_path(url)
     try:
-        return cached.read_bytes()
+        data = cached.read_bytes()
+        if data:
+            return data  # downloaded in an earlier run
     except OSError:
         pass
     if not url.startswith("https://"):
@@ -236,11 +382,14 @@ def fetch_image(url: str) -> bytes:
         data = response.read(MAX_IMAGE_BYTES + 1)
     if len(data) > MAX_IMAGE_BYTES:
         raise ValueError(f"Image too big: {url}")
+    partial = cached.with_name(f"{cached.name}.{threading.get_ident()}.part")
     try:
         IMAGE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        cached.write_bytes(data)
-    except OSError:
-        pass  # caching is only an optimization
+        partial.write_bytes(data)
+        os.replace(partial, cached)  # never a half-written cover on disk
+    except OSError:  # caching is only an optimization
+        with contextlib.suppress(OSError):
+            partial.unlink(missing_ok=True)
     return data
 
 

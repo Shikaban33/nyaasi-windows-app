@@ -8,6 +8,10 @@ Guards:
   or resized VLC's window while a VLC thread waited for the GIL.
 - Hardware-decoding failure in the log switches to software and reopens.
 - A released player ignores calls (touching freed libVLC objects crashes).
+- Audio-retry blackout: VLC logs "failed to create audio output" on its way
+  to a working output (HEVC MKV with AC3/TrueHD), and the player reopened the
+  whole media a second in (black, then playing again as if restarted). It may
+  reopen only when video plays and no audio buffers do.
 Skips when libVLC isn't found (vendor/vlc or an installed VLC).
 """
 
@@ -85,6 +89,28 @@ class VlcBackend(unittest.TestCase):
         self.player.setSource(QUrl("http://127.0.0.1:9/x.mkv"))
         self.player.setPlaybackRate(1.0)
         self.player._on_log(vlc_backend._HW_FAILED)
+
+
+class AudioRetryDecision(unittest.TestCase):
+    decide = staticmethod(vlc_backend.audio_retry_decision)
+
+    def test_audio_playing_means_no_reopen(self):
+        self.assertEqual(self.decide((25, 40), None, 5), ("ok", 40))
+
+    def test_waits_while_no_video_is_shown(self):
+        self.assertEqual(self.decide((0, 0), None, 5), ("wait", None))
+
+    def test_reopens_only_when_audio_stays_silent(self):
+        decision, played = self.decide((25, 0), None, 5)
+        self.assertEqual(decision, "wait")
+        self.assertEqual(self.decide((50, played), played, 4)[0], "reopen")
+
+    def test_audio_starting_late_is_ok(self):
+        self.assertEqual(self.decide((50, 3), 0, 4), ("ok", 3))
+
+    def test_gives_up_without_stats_or_checks(self):
+        self.assertEqual(self.decide(None, None, 5)[0], "give_up")
+        self.assertEqual(self.decide((0, 0), None, 0)[0], "give_up")
 
 
 if __name__ == "__main__":

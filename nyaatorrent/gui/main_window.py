@@ -100,6 +100,45 @@ ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
 
 CONTENT_MARGINS = (34, 28, 34, 24)
 
+# DwmSetWindowAttribute (Windows 11+; older Windows rejects them, harmlessly)
+_DWMWA_WINDOW_CORNER_PREFERENCE = 33
+_DWMWA_BORDER_COLOR = 34
+_DWMWCP_DEFAULT, _DWMWCP_DONOTROUND = 0, 1
+_DWMWA_COLOR_DEFAULT, _DWMWA_COLOR_NONE = 0xFFFFFFFF, 0xFFFFFFFE
+
+
+def set_window_frame_hidden(window: QWidget, hidden: bool) -> None:
+    """Windows 11 draws a 1 px accent border and rounded corners around
+    top-level windows, which shows as a thin line around fullscreen video.
+    `hidden` turns both off; False puts the system default back."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        hwnd = int(window.winId())
+        dwm = ctypes.windll.dwmapi
+        for attribute, value in (
+            (
+                _DWMWA_BORDER_COLOR,
+                _DWMWA_COLOR_NONE if hidden else _DWMWA_COLOR_DEFAULT,
+            ),
+            (
+                _DWMWA_WINDOW_CORNER_PREFERENCE,
+                _DWMWCP_DONOTROUND if hidden else _DWMWCP_DEFAULT,
+            ),
+        ):
+            data = ctypes.c_uint(value)
+            dwm.DwmSetWindowAttribute(
+                ctypes.c_void_p(hwnd),
+                ctypes.c_uint(attribute),
+                ctypes.byref(data),
+                ctypes.c_uint(ctypes.sizeof(data)),
+            )
+    except (AttributeError, OSError):
+        pass  # no DWM (e.g. offscreen tests): nothing is drawn anyway
+
+
 HOME_PAGE = 0
 SEARCH_PAGE = 1
 FAVORITES_PAGE = 2
@@ -1259,13 +1298,21 @@ class MainWindow(QMainWindow):
         self._player.setFocus()  # so Space/F work right away
 
     def _on_player_fullscreen(self, on: bool) -> None:
-        """Fullscreen video: hide the sidebar and margins, fill the screen."""
+        """Fullscreen video: hide the sidebar and margins, fill the screen.
+
+        Edge to edge and black: no sky behind the video (pixels the native
+        video window leaves at fractional scales showed as light lines) and
+        no Windows 11 window border."""
         if on:
             self._was_maximized = self.isMaximized()
             self.sidebar.hide()
             self.content_layout.setContentsMargins(0, 0, 0, 0)
+            self.sky.set_blackout(True)
             self.showFullScreen()
+            set_window_frame_hidden(self, True)
         else:
+            set_window_frame_hidden(self, False)
+            self.sky.set_blackout(False)
             self.sidebar.show()
             self.content_layout.setContentsMargins(*CONTENT_MARGINS)
             if self._was_maximized:
@@ -1366,11 +1413,6 @@ class MainWindow(QMainWindow):
         row = self._existing_rows.get(_normalize(name))
         if row is not None:
             self._remove_row(row)
-
-    def _all_download_rows(self) -> list[DownloadRow]:
-        return [*self._existing_rows.values()] + [
-            dl.row for dl in self.active_downloads.values()
-        ]
 
     def _remove_row(self, row: DownloadRow) -> None:
         for key, existing in list(self._existing_rows.items()):

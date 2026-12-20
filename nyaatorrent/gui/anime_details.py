@@ -46,7 +46,9 @@ class _Lookup(QRunnable):
     def run(self) -> None:
         info, error = None, ""
         try:
-            info = fetch_anime_info(self._title)
+            # Opened or asked again by the user: retry a recent failure
+            # (still one request when the card's cover lookup is running)
+            info = fetch_anime_info(self._title, retry_errors=True)
         except RateLimitedError as exc:
             error = str(exc)
         except OSError as exc:

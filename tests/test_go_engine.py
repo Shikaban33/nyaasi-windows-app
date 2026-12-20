@@ -359,6 +359,46 @@ class Session(FakeEngineCase):
         self.assertEqual(urgent[-1]["file"], videos[1].index)
         self.assertTrue(calls(self.engine, "POST", f"/p/{old}/cancel"))
 
+    def test_tight_prebuffer_polling_keeps_one_refresh_and_one_preload(self):
+        """prebuffer_status() starts its refresh on a thread of its own: a
+        caller polling it in a tight loop (right after select(), while the
+        engine is slow) must get one refresh thread at a time, not one per
+        call, and the refresh racing with select()'s own thread must not
+        start the file's urgent preload twice."""
+        s = self.session()
+        video = s.video_files()[0]
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        real = self.engine.request
+
+        def request(method, path, *args, **kwargs):
+            if "/preload" in path or path.startswith("/p/"):
+                gate.wait(5)  # a slow engine
+            return real(method, path, *args, **kwargs)
+
+        def refreshing():
+            return sum(
+                1 for t in threading.enumerate() if t.name == "go-stream-prebuffer"
+            )
+
+        with mock.patch.object(self.engine, "request", request):
+            s.select(video)
+            most = 0
+            for _ in range(300):
+                self.assertEqual(s.prebuffer_status(), (0, 0, False))
+                most = max(most, refreshing())
+            self.assertLessEqual(most, 1)
+            gate.set()
+            self.assertTrue(s.wait_idle())
+            self.assertTrue(wait_until(lambda: s.prebuffer_status()[2], 5))
+        self.assertTrue(wait_until(lambda: refreshing() == 0, 5))
+        urgent = [
+            c[2]
+            for c in calls(self.engine, "POST", "/t/1/preload")
+            if not c[2]["background"]
+        ]
+        self.assertEqual(len(urgent), 1, urgent)
+
 
 class Opening(FakeEngineCase):
     def test_nyaa_torrent_added_by_a_second_open(self):

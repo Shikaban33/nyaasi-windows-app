@@ -32,6 +32,9 @@ from PySide6.QtWidgets import QWidget
 NETWORK_CACHE_MS = 3000  # torrent data comes in bursts: keep a little in hand
 POSITION_POLL_MS = 250
 AUDIO_RETRY_DELAY_MS = 1000
+# Checks of "is audio really playing?" (AUDIO_RETRY_DELAY_MS apart) after VLC
+# logged an audio output failure, before giving up without reopening
+AUDIO_CHECKS = 20
 REOPEN_SETTLE_S = 5.0  # longest the reopened media may take to reach its start
 START_HOLD_S = 10.0  # play() to Playing: the position doesn't go backwards
 PLAYING_HOLD_S = 1.0  # nor for this long after Playing is first reported
@@ -44,7 +47,10 @@ _load_error: str | None = None
 # until the media is reopened with software decoding.
 _HW_FAILED = b"hardware acceleration picture allocation failed"
 # No audio device could be opened for this media (device busy, unplugged or
-# switching): the video plays silently unless the media is reopened.
+# switching): the video plays silently unless the media is reopened. VLC also
+# logs it on its way to a working output (e.g. trying a format the device
+# won't take while it opens a TrueHD/AC3 track, then decoding to PCM), so it
+# only counts once video plays and audio doesn't (see _check_audio).
 _AUDIO_FAILED = b"failed to create audio output"
 LOG_POLL_MS = 500
 LOG_ROTATE_BYTES = 4 * 1024 * 1024  # a log file this big starts over
@@ -230,6 +236,29 @@ class _VlcLog:
                 pass
 
 
+def audio_retry_decision(
+    stats: tuple[int, int] | None, played: int | None, checks_left: int
+) -> tuple[str, int | None]:
+    """What to do about a logged audio output failure, from the media's
+    (pictures displayed, audio buffers played) and the audio buffer count of
+    the previous check (None before the first one with video).
+
+    "wait" while video hasn't started (still buffering) or to see whether the
+    count moves, "ok" once audio buffers play, "reopen" when video plays and
+    no audio does, "give_up" when out of checks or VLC has no statistics.
+    Returns the decision and the count to compare the next check against."""
+    if stats is None or checks_left <= 0:
+        return "give_up", played
+    pictures, abuffers = stats
+    if pictures <= 0:
+        return "wait", played  # nothing shown yet: no sign either way
+    if played is None:
+        return ("ok", abuffers) if abuffers > 0 else ("wait", abuffers)
+    if abuffers > played:
+        return "ok", abuffers
+    return "reopen", abuffers
+
+
 @atexit.register
 def _stop_logging() -> None:
     # Players never released: close their log files so they're deleted
@@ -255,16 +284,12 @@ class VlcVideoWidget(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         self.input_sink = None
-        self.custom_subtitles = True
         self._ignore_next_release = False
 
     def paintEvent(self, _event: QPaintEvent) -> None:
         # Black until (and between) VLC's frames; VLC draws in its own child
         # window on top. Opaque, so without this the page behind showed through.
         QPainter(self).fillRect(self.rect(), QColor("black"))
-
-    def set_custom_subtitles(self, enabled: bool) -> None:
-        self.custom_subtitles = enabled  # applies from the next player opened
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -418,24 +443,58 @@ class VlcMediaPlayer(QObject):
             self._use_software_decoding()
             self._reopen()
         elif fmt.startswith(_AUDIO_FAILED) and not self._audio_retried:
-            # Often brief (the device was busy or switching): try once more
+            # Often brief (the device was busy or switching): reopen once, but
+            # only if audio really isn't playing. Reopening stops the video
+            # (black) and loads it again, so a needless one looks like the
+            # episode restarting a second in.
             self._audio_retried = True
-            source_id = self._source_id
-            QTimer.singleShot(
-                AUDIO_RETRY_DELAY_MS, lambda: self._retry_audio(source_id)
-            )
+            self._schedule_audio_check(self._source_id, AUDIO_CHECKS, None)
 
     def _use_software_decoding(self) -> None:
         global _software_decoding
         self._software = _software_decoding = True  # later episodes too
 
-    def _retry_audio(self, source_id: int) -> None:
-        playing = (
-            QMediaPlayer.PlaybackState.PlayingState,
-            QMediaPlayer.PlaybackState.PausedState,
+    def _schedule_audio_check(
+        self, source_id: int, checks_left: int, played: int | None
+    ) -> None:
+        QTimer.singleShot(
+            AUDIO_RETRY_DELAY_MS,
+            self,
+            lambda: self._check_audio(source_id, checks_left, played),
         )
-        if source_id == self._source_id and self._state in playing:
+
+    def _check_audio(
+        self, source_id: int, checks_left: int, played: int | None
+    ) -> None:
+        """After an audio output failure in VLC's log: reopen the media once
+        if video plays but audio doesn't (see audio_retry_decision)."""
+        if (
+            self._released
+            or source_id != self._source_id
+            or self._restarting
+            or self._state != QMediaPlayer.PlaybackState.PlayingState
+        ):
+            return  # another source, stopped, or paused (no audio to expect)
+        stats = self._media_stats()
+        decision, played = audio_retry_decision(stats, played, checks_left)
+        if decision == "reopen":
             self._reopen()
+        elif decision == "wait":
+            self._schedule_audio_check(source_id, checks_left - 1, played)
+
+    def _media_stats(self) -> tuple[int, int] | None:
+        """(pictures displayed, audio buffers played) of the current media,
+        None if VLC has no statistics for it."""
+        media = self._mp.get_media()
+        if media is None:
+            return None
+        try:
+            stats = vlc_module().MediaStats()
+            if not media.get_stats(stats):
+                return None
+            return stats.displayed_pictures, stats.played_abuffers
+        finally:
+            media.release()
 
     def _reopen(self) -> None:
         """Reopen the current media where it is, with the same tracks, without

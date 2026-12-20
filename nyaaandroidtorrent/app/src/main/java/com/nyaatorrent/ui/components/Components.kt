@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -377,8 +376,6 @@ fun Chip(text: String, color: Color = LocalPalette.current.muted) {
             .padding(horizontal = 10.dp, vertical = 4.dp),
     )
 }
-
-val ScreenPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp)
 
 @Composable
 fun CircleIconButton(icon: ImageVector, description: String, onClick: () -> Unit, modifier: Modifier = Modifier) {

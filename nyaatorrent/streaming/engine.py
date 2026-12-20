@@ -872,9 +872,6 @@ class StreamSession:
             return "peers send no data, looking for more"
         return "no peers, looking for more"
 
-    def read_ahead_bytes(self) -> int:
-        return self._read_ahead
-
     def prebuffer_status(self) -> tuple[int, int, bool]:
         """Progress on what the player needs before it can start: the beginning
         of the file plus its end (where the index usually is).

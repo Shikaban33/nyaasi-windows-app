@@ -19,9 +19,12 @@ from typing import Any
 
 from PySide6.QtCore import QLocale, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
+    QColor,
     QHideEvent,
     QKeySequence,
     QMouseEvent,
+    QPainter,
+    QPaintEvent,
     QShortcut,
     QShowEvent,
 )
@@ -1161,6 +1164,14 @@ class PlayerView(QWidget):
     def _toggle_fullscreen(self) -> None:
         self._set_fullscreen(not self._fullscreen)
 
+    def paintEvent(self, event: QPaintEvent) -> None:
+        # Fullscreen: black behind the video, so an edge it doesn't cover
+        # (size rounding of the native video window) isn't a light line
+        if self._fullscreen:
+            QPainter(self).fillRect(self.rect(), QColor("black"))
+        else:
+            super().paintEvent(event)
+
     def _set_fullscreen(self, on: bool) -> None:
         if on == self._fullscreen or (on and self.pages.currentIndex() != PLAYER_PAGE):
             return
@@ -1168,6 +1179,7 @@ class PlayerView(QWidget):
         self.fullscreen_changed.emit(on)  # main window goes (or leaves) fullscreen
         self.header_widget.setVisible(not on)
         self.status_label.setVisible(not on)
+        self.update()  # black background (see paintEvent) on or off
         icon = (
             QStyle.StandardPixmap.SP_TitleBarNormalButton
             if on

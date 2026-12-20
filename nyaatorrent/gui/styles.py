@@ -454,6 +454,7 @@ class SkyBackground(QWidget):
         super().__init__(parent)
         self._dark = dark
         self._cache: QPixmap | None = None
+        self._blackout = False  # fullscreen video: plain black, no sky
         rng = random.Random(7)  # the same sky every launch
         # (x, y) as fractions, stars thinning out towards the bottom
         self._stars = [
@@ -466,11 +467,24 @@ class SkyBackground(QWidget):
         self._cache = None
         self.update()
 
+    def set_blackout(self, on: bool) -> None:
+        """Paint plain black instead of the sky (fullscreen video). Any pixel
+        the video doesn't cover (rounding at fractional scales leaves a 1 px
+        edge around the native video window) then shows black, not sky."""
+        self._blackout = on
+        self.update()
+
+    def blackout(self) -> bool:
+        return self._blackout
+
     def resizeEvent(self, event: QResizeEvent) -> None:
         self._cache = None
         super().resizeEvent(event)
 
     def paintEvent(self, event: QPaintEvent) -> None:
+        if self._blackout:
+            QPainter(self).fillRect(self.rect(), QColor("black"))
+            return
         if self._cache is None:
             self._cache = self._render()
         QPainter(self).drawPixmap(0, 0, self._cache)

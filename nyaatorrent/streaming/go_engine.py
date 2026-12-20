@@ -1157,9 +1157,6 @@ class GoStreamSession:
     def _send_read_ahead(self) -> None:
         self._call("POST", "/t/{h}/readahead", {"bytes": self._read_ahead})
 
-    def read_ahead_bytes(self) -> int:
-        return self._read_ahead
-
     # ── Reading ───────────────────────────────────────────────────────────────
 
     def stream_url(self, client: str | None = None) -> str:
