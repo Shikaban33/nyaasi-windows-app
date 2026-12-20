@@ -9,8 +9,10 @@ from __future__ import annotations
 import re
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path, PurePath
 from typing import Any
 
@@ -80,6 +82,9 @@ SEEK_LARGE_MS = 60_000  # Ctrl+Left/Right
 VOLUME_STEP = 5  # Up/Down, in percent
 SAVE_PROGRESS_EVERY = 10  # status polls (500 ms each) between progress saves
 PRELOAD_BEFORE_END_MS = 3 * 60_000  # start downloading the next episode then
+STATUS_INTERVAL = 0.5  # seconds between stream status checks (_StatusPoller)
+STALL_AFTER = 2.0  # seconds playing without the position moving: say so
+MB = 1024**2
 
 # on_progress(episode_path, episode_name, position_ms, duration_ms)
 ProgressCallback = Callable[[str, str, int, int], None]
@@ -195,6 +200,86 @@ class _VlcAudio:
         self._player.set_volume(0.0 if self._muted else self._volume)
 
 
+@dataclass(frozen=True)
+class _Status:
+    """What the stream is doing, collected off the GUI thread (_StatusPoller)."""
+
+    generation: int  # PlayerView._generation it was collected for
+    has_metadata: bool = False
+    stats: dict[str, float] | None = None
+    prebuffer: tuple[int, int, bool] | None = None  # while waiting for it
+    problem: str = ""
+
+
+class _StatusPoller:
+    """Asks libtorrent how the stream is doing on a thread of its own.
+
+    Every libtorrent status call waits for its network thread, and a busy
+    session (a recheck, a big removal) can keep that waiting for a while: on
+    the GUI thread that froze the player twice a second. PlayerView sets
+    what it wants (generation, want_prebuffer, prefetch) and reads `status`.
+    Calls that change the stream (check_health, prefetch) hold `lock`, which
+    PlayerView also holds around StreamSession.select().
+    """
+
+    def __init__(self, stream: StreamSession) -> None:
+        self._stream = stream
+        self.lock = threading.Lock()
+        self.status: _Status | None = None
+        self.generation = 0
+        self.want_prebuffer = False
+        self.prefetch: VideoFile | None = None  # next episode to preload
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run, name="player-status", daemon=True
+        )
+        self._thread.start()
+
+    def wake(self) -> None:
+        """Collect now instead of at the next interval."""
+        self._wake.set()
+
+    def stop(self) -> None:
+        """Stop and wait (briefly) for a call in progress: the stream is
+        closed right after."""
+        self._stop.set()
+        self._wake.set()
+        if self._thread is not threading.current_thread():
+            self._thread.join(timeout=2.0)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self._wake.clear()
+            try:
+                self._collect()
+            except Exception:  # noqa: BLE001 (e.g. the handle went invalid)
+                pass  # keep the last status; tried again next time
+            self._wake.wait(STATUS_INTERVAL)
+
+    def _collect(self) -> None:
+        stream = self._stream
+        generation = self.generation  # read first: select() is done for it
+        if stream.closed:
+            self._stop.set()
+            return
+        if not stream.has_metadata():
+            self.status = _Status(generation)
+            return
+        if stream.file is None:
+            self.status = _Status(generation, has_metadata=True)
+            return
+        with self.lock:
+            if self._stop.is_set():
+                return
+            problem = stream.check_health()
+            target = self.prefetch
+            if target is not None:
+                stream.prefetch(target)  # sets its deadlines again now and then
+        prebuffer = stream.prebuffer_status() if self.want_prebuffer else None
+        self.status = _Status(generation, True, stream.stats(), prebuffer, problem)
+
+
 class _VideoWidget(QVideoWidget):
     """Video output whose subtitles are drawn by the player (SubtitleOverlay).
 
@@ -216,26 +301,12 @@ class _VideoWidget(QVideoWidget):
         self.input_sink = QVideoSink(self)
         self.input_sink.videoFrameChanged.connect(self._show_frame)
         self.input_sink.subtitleTextChanged.connect(self._show_subtitle)
-        # Off: Qt draws the subtitles itself, plain but lighter (set by the player)
-        self.custom_subtitles = True
 
     def _show_frame(self, frame: QVideoFrame) -> None:
         self.videoSink().setVideoFrame(frame)
 
     def _show_subtitle(self, text: str) -> None:
-        text = clean_subtitle_text(text)
-        if self.custom_subtitles:
-            self.subtitle_changed.emit(text)
-        else:
-            self.videoSink().setSubtitleText(text)
-
-    def set_custom_subtitles(self, enabled: bool) -> None:
-        if enabled == self.custom_subtitles:
-            return
-        self.custom_subtitles = enabled
-        # Clear whichever of the two was showing the current line
-        self.subtitle_changed.emit("")
-        self.videoSink().setSubtitleText("")
+        self.subtitle_changed.emit(clean_subtitle_text(text))
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -299,6 +370,12 @@ class PlayerView(QWidget):
         self._reconnects = 0
         self._recoveries = 0
         self._generation = 0  # bumped per episode start; stale timers check it
+        self._stopped = False
+        # Playing but the picture stands still (the part being played isn't
+        # downloaded yet, e.g. after a seek): players don't always report it
+        self._stalled = False
+        self._stall_position = -1
+        self._stall_since = 0.0
         self._fullscreen = False
         self._start_position = 0  # ms; where the current episode starts
 
@@ -348,10 +425,20 @@ class PlayerView(QWidget):
         layout.addWidget(self.status_label)
 
         self._osd = OsdLabel(self)
-        self._subtitles = SubtitleOverlay(self, self.video, self._settings)
-        self.video.subtitle_changed.connect(self._subtitles.set_text)
+        # Qt's player: subtitles drawn in our style. VLC draws its own.
+        self._subtitles: SubtitleOverlay | None = None
+        if not self._vlc:
+            self._subtitles = SubtitleOverlay(self, self.video, self._settings)
+            self.video.subtitle_changed.connect(self._subtitles.set_text)
         self._fullscreen_bar = AutoHideBar(self)
         self._shortcuts = self._create_shortcuts()
+
+        # libtorrent status calls run on a thread (local files need none)
+        self._poller = (
+            None if getattr(stream, "is_local", False) else _StatusPoller(stream)
+        )
+        if self._poller is None:
+            self.status_label.setText("Opening the file...")
 
         self._timer = QTimer(self)
         self._timer.setInterval(500)
@@ -374,7 +461,6 @@ class PlayerView(QWidget):
         self._player_page_layout = layout
 
         self.video = VlcVideoWidget() if self._vlc else _VideoWidget()
-        self.video.custom_subtitles = bool(self._settings.get("custom_subtitles", True))
         self.video.setStyleSheet("background: black;")
         self.video.clicked.connect(self._toggle_play)
         self.video.double_clicked.connect(self._toggle_fullscreen)
@@ -432,7 +518,7 @@ class PlayerView(QWidget):
             QComboBox.SizeAdjustPolicy.AdjustToContents
         )
         self.subtitle_box.hide()
-        if not self._external_players:
+        if not self._external_players and not self._vlc:
             self.subtitle_box.setToolTip(
                 "The built-in player shows subtitles as plain text.\n"
                 "Install VLC or mpv for fully styled subtitles."
@@ -498,7 +584,7 @@ class PlayerView(QWidget):
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
         for shortcut in self._shortcuts:
-            shortcut.setEnabled(True)
+            shortcut.setEnabled(not self._stopped)
 
     def hideEvent(self, event: QHideEvent) -> None:
         super().hideEvent(event)
@@ -515,26 +601,51 @@ class PlayerView(QWidget):
 
     # ── Stream lifecycle ──────────────────────────────────────────────────────
 
+    def _stream_status(self) -> _Status | None:
+        """The latest stream status for the current episode (None: not known
+        yet). Torrents: from the poller thread; local files: asked directly
+        (no libtorrent involved, so it's instant)."""
+        if self._poller is None:
+            prebuffer = self.stream.prebuffer_status()
+            return _Status(self._generation, True, self.stream.stats(), prebuffer)
+        status = self._poller.status
+        if status is None or status.generation != self._generation:
+            return None
+        return status
+
     def _poll(self) -> None:
         if self.stream.closed:
+            self._timer.stop()  # closed from outside (stop() wasn't called)
             return
         page = self.pages.currentIndex()
         if page == LOADING_PAGE:
             self._wait_for_metadata()
         elif page == PLAYER_PAGE:
+            status = self._stream_status()
             if self._waiting_for_prebuffer:
-                self._check_prebuffer()
-            check_health = getattr(self.stream, "check_health", None)  # not local files
-            if check_health is not None:
-                check_health()
-            self._update_status()
+                self._check_prebuffer(status)
+            self._watch_for_stall()
+            self._update_status(status)
             self._preload_next(self.player.position())
             self._polls_since_save += 1
             if self._polls_since_save >= SAVE_PROGRESS_EVERY:
                 self._save_progress()
 
+    def _watch_for_stall(self) -> None:
+        """Note when playback stands still although the player says it plays."""
+        position = self.player.position()
+        now = time.monotonic()
+        playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        if not playing or position != self._stall_position:
+            self._stall_position = position
+            self._stall_since = now
+            self._stalled = False
+        elif now - self._stall_since >= STALL_AFTER:
+            self._stalled = True
+
     def _wait_for_metadata(self) -> None:
-        if not self.stream.has_metadata():
+        status = self._stream_status()
+        if status is None or not status.has_metadata:
             if time.monotonic() > self._metadata_deadline:
                 self._fail("Couldn't get torrent info: no peers found.")
             return
@@ -589,12 +700,23 @@ class PlayerView(QWidget):
         self._save_progress()  # remember where we were in the previous episode
         self._generation += 1
         self._chosen_audio = self._chosen_subtitle = None  # new episode
+        self._resume_position = None
         self.player.stop()
-        self._subtitles.set_text("")
+        if self._subtitles is not None:
+            self._subtitles.set_text("")
         self.player.setSource(QUrl())
         self._server.unregister(self.stream)  # old URL stops working
         self._start_position = position
-        self.stream.select(video, position / duration if duration else 0.0)
+        fraction = position / duration if duration else 0.0
+        if self._poller is None:
+            self.stream.select(video, fraction)
+        else:
+            with self._poller.lock:  # not while it checks or preloads
+                self._poller.prefetch = None
+                self._poller.want_prebuffer = True
+                self.stream.select(video, fraction)
+                # Statuses collected from now on are about this episode
+                self._poller.generation = self._generation
         self._url = self._server.register(self.stream)
         self.title_label.setText(video.name)
         self.next_btn.setVisible(self._next_index() is not None)
@@ -606,18 +728,44 @@ class PlayerView(QWidget):
         # The player gives up (FFmpeg timeout) if the first bytes take too long,
         # so only hand it the stream once the start and end are downloaded.
         self._waiting_for_prebuffer = True
-        self._check_prebuffer()
+        self._stalled = False
+        self._stall_position = -1
+        # Once right away, so a warm or cached episode starts without waiting
+        # for the next status
+        try:
+            ready = self.stream.prebuffer_status()
+        except RuntimeError:  # the torrent went away meanwhile
+            ready = None
+        first = _Status(self._generation, True, prebuffer=ready) if ready else None
+        self._check_prebuffer(first)
+        # Not the previous episode's line until the next status comes in
+        self._update_status(first)
+        if self._poller is not None:
+            self._poller.wake()
 
-    def _check_prebuffer(self) -> None:
-        if self.stream.prebuffer_status()[2]:
+    def _check_prebuffer(self, status: _Status | None) -> None:
+        if status is not None and status.prebuffer and status.prebuffer[2]:
             self._waiting_for_prebuffer = False
+            if self._poller is not None:
+                self._poller.want_prebuffer = False
             self._load_media(self._start_position)
 
     def _load_media(self, position: int = 0) -> None:
         self._playback_error = None
-        self._resume_position = position or None
         self.player.setSource(QUrl())  # force a fresh connection
         self.player.setSource(QUrl(self._url))
+        if self._vlc and position:
+            # VLC opens right there (:start-time) instead of reading and
+            # showing the start first, then seeking
+            self._resume_position = None
+            self.player.setPosition(position)
+            if self._reconnects == 0 and self._recoveries == 0:
+                self._osd.show_message(
+                    f"Resumed at {format_time(position)}", self.video
+                )
+        else:
+            # Qt: seek once the media has loaded (_on_media_status_changed)
+            self._resume_position = position or None
         self.player.play()
 
     def _on_media_status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
@@ -634,21 +782,29 @@ class PlayerView(QWidget):
         elif status == QMediaPlayer.MediaStatus.EndOfMedia:
             self._save_progress(finished=True)
             if self._settings.get("auto_play_next", True):
-                # After this signal: switching episodes stops the player
-                QTimer.singleShot(0, self._play_next)
+                # After this signal: switching episodes stops the player.
+                # Only if nothing else (Stop, another episode) happened first.
+                generation = self._generation
+                QTimer.singleShot(0, self, lambda: self._auto_next(generation))
+
+    def _auto_next(self, generation: int) -> None:
+        if generation == self._generation:
+            self._play_next()
 
     def _preload_next(self, position: int) -> None:
-        """Near the end of an episode, start downloading the next one."""
+        """Near the end of an episode, start downloading the next one (on the
+        poller's thread: preloading changes priorities and deadlines)."""
+        if self._poller is None or self._poller.prefetch is not None:
+            return  # downloaded files: no need; or already preloading
         duration = self.player.duration()
         index = self._next_index()
         if (
             duration <= 0
             or index is None
             or duration - position > PRELOAD_BEFORE_END_MS
-            or not hasattr(self.stream, "prefetch")  # downloaded files: no need
         ):
             return
-        self.stream.prefetch(self.episode_box.itemData(index))
+        self._poller.prefetch = self.episode_box.itemData(index)
 
     def _next_index(self) -> int | None:
         """Index of the episode after the current one, if any."""
@@ -658,8 +814,10 @@ class PlayerView(QWidget):
         return index + 1
 
     def _play_next(self) -> None:
+        if self.stream.closed:
+            return
         index = self._next_index()
-        if index is None or self.stream.closed:
+        if index is None:
             return
         # Selecting it in the episode box starts it (see _on_episode_selected)
         self.episode_box.setCurrentIndex(index)
@@ -718,33 +876,61 @@ class PlayerView(QWidget):
             return None
         return Path(self.stream.file.path).parts[0]
 
-    def _update_status(self) -> None:
-        if getattr(self.stream, "is_local", False):
-            text = "Playing from your downloads"
-            if self._playback_error:
-                text = f"{self._playback_error} · {text}"
-            self.status_label.setText(text)
-            return
-        stats = self.stream.stats()
-        text = (
-            f"{stats['speed_mb']:.1f} MB/s · {stats['peers']} peers "
-            f"({stats['seeds']} seeds) · {stats['downloaded_pct']:.0f}% of file"
-        )
+    def _update_status(self, status: _Status | None = None) -> None:
+        """The line under the video: what the player is doing first (buffering,
+        an error), then the download, then why it's stuck (if it is)."""
+        parts = []
         if self._waiting_for_prebuffer:
-            done, needed, _ready = self.stream.prebuffer_status()
-            text = (
-                f"Buffering before playback: {done / 1024**2:.1f} / "
-                f"{needed / 1024**2:.1f} MB · {text}"
-            )
-            if stats["speed_mb"] < 0.01 and not self.stream.problem:
-                text += " · waiting for peers to send data"
+            buffering = "Buffering before playback"
+            if status is not None and status.prebuffer and status.prebuffer[1]:
+                done, needed, _ready = status.prebuffer
+                if f"{done / MB:.1f}" == f"{needed / MB:.1f}":
+                    # (all but the last blocks: "16.0 of 16.0 MB" looks hung)
+                    buffering += f": finishing the last of {needed / MB:.1f} MB"
+                else:
+                    buffering += f": {done / MB:.1f} of {needed / MB:.1f} MB"
+            parts.append(buffering)
         elif self._playback_error:
-            text = f"{self._playback_error} · {text}"
+            parts.append(self._playback_error)
         elif self.player.mediaStatus() in BUFFERING_STATES:
-            text = "Buffering... " + text
-        if self.stream.problem:  # why no data comes in (see StreamSession.check_health)
-            text += f" · {self.stream.problem}"
-        self.status_label.setText(text)
+            parts.append("Buffering...")
+        elif (
+            self._stalled
+            and status is not None
+            and status.stats is not None
+            and status.stats["downloaded_pct"] < 100
+        ):
+            parts.append("Buffering: waiting for this part to download")
+        if getattr(self.stream, "is_local", False):
+            parts.append("Playing from your downloads")
+            self.status_label.setText(" · ".join(parts))
+            return
+
+        stats = status.stats if status is not None else None
+        if stats is None:
+            parts.append("Connecting to peers...")
+        elif stats["downloaded_pct"] >= 100:
+            parts.append("Episode fully downloaded")
+        else:
+            if stats["peers"]:
+                parts.append(
+                    f"{stats['speed_mb']:.1f} MB/s from {stats['peers']} peers "
+                    f"({stats['seeds']} seeds)"
+                )
+            else:
+                parts.append("Looking for peers...")
+            parts.append(f"{stats['downloaded_pct']:.0f}% of episode downloaded")
+        problem = status.problem if status is not None else ""
+        if problem:  # why no data comes in (see StreamSession.check_health)
+            parts.append(problem)
+        elif (
+            self._waiting_for_prebuffer
+            and stats is not None
+            and stats["peers"]
+            and stats["speed_mb"] < 0.01
+        ):
+            parts.append("waiting for peers to send data")
+        self.status_label.setText(" · ".join(parts))
 
     # ── Playback controls ─────────────────────────────────────────────────────
 
@@ -763,8 +949,10 @@ class PlayerView(QWidget):
             self._osd.show_message("Playing", self.video)
 
     def _seek_by(self, delta_ms: int) -> None:
+        if not self._has_media():
+            return
         duration = self.player.duration()
-        if not self._has_media() or duration <= 0:
+        if duration <= 0:
             return
         target = min(max(0, self.player.position() + delta_ms), duration)
         self.player.setPosition(target)
@@ -870,21 +1058,27 @@ class PlayerView(QWidget):
         self.player.setActiveSubtitleTrack(index - 1)
 
     def _on_player_error(self, _error: QMediaPlayer.Error, message: str) -> None:
-        fully_downloaded = self.stream.stats()["downloaded_pct"] >= 100
-        if (
-            self._reconnects < MAX_RECONNECTS
-            and not self.stream.closed
-            and not fully_downloaded  # then waiting can't help: a real error
-        ):
+        if self.stream.closed or not self._has_media():
+            return  # stopped or switching: the old media's error doesn't matter
+        status = self._stream_status()
+        if status is not None and status.stats is not None:
+            fully_downloaded = status.stats["downloaded_pct"] >= 100
+        else:  # no status yet: ask (rare, only on an error)
+            try:
+                fully_downloaded = self.stream.stats()["downloaded_pct"] >= 100
+            except RuntimeError:
+                fully_downloaded = False
+        generation = self._generation
+        if self._reconnects < MAX_RECONNECTS and not fully_downloaded:
             # Usually a timeout while the needed part is still downloading
             # (e.g. after a seek): give it time, then reconnect where we were.
+            # (Fully downloaded, waiting can't help: a real error.)
             self._reconnects += 1
             position = self._resume_position or self.player.position()
             self._playback_error = "Waiting for data, reconnecting..."
-            self._update_status()
-            generation = self._generation
+            self._update_status(status)
             QTimer.singleShot(
-                RECONNECT_DELAY_MS, lambda: self._reconnect(position, generation)
+                RECONNECT_DELAY_MS, self, lambda: self._reconnect(position, generation)
             )
             return
         if fully_downloaded and self._recoveries < MAX_RECOVERIES:
@@ -893,15 +1087,14 @@ class PlayerView(QWidget):
                 RECOVERY_SKIP_MS
             )
             self._playback_error = f"Playback error ({message}), recovering..."
-            self._update_status()
-            generation = self._generation
+            self._update_status(status)
             QTimer.singleShot(
-                RECOVERY_DELAY_MS, lambda: self._reconnect(position, generation)
+                RECOVERY_DELAY_MS, self, lambda: self._reconnect(position, generation)
             )
             return
         hint = " Try 'Open in VLC/mpv'." if self._external_players else ""
         self._playback_error = f"Playback error: {message}.{hint}"
-        self._update_status()
+        self._update_status(status)
 
     def _reconnect(self, position: int, generation: int) -> None:
         # Skip if stopped, or if the user switched episode in the meantime
@@ -952,10 +1145,15 @@ class PlayerView(QWidget):
             self.stopped.emit()
 
     def stop(self) -> bool:
-        """Stop playback and streaming. Returns False if the user cancelled."""
-        if self.stream.closed:
+        """Stop playback and streaming. Returns False if the user cancelled.
+        Safe to call again (e.g. Stop, then closing the window)."""
+        if self._stopped:
             return True
-        if self._external_process and self._external_process.poll() is None:
+        if (
+            not self.stream.closed
+            and self._external_process
+            and self._external_process.poll() is None
+        ):
             reply = QMessageBox.question(
                 self,
                 "Stop streaming?",
@@ -964,15 +1162,26 @@ class PlayerView(QWidget):
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return False
+        self._stopped = True
         self._save_progress()
         self._timer.stop()
+        for shortcut in self._shortcuts:  # no more keys for a released player
+            shortcut.setEnabled(False)
+        self.controls_bar.setEnabled(False)
+        self._generation += 1  # pending reconnects and auto-next see this
         self._set_fullscreen(False)
         self._osd.hide()
-        self._subtitles.set_text("")
+        if self._subtitles is not None:
+            self._subtitles.detach()  # stops following the main window
         self.player.stop()
         self.player.setSource(QUrl())
+        # Late events (VLC's arrive queued from its threads) must not reach
+        # the handlers once the player is released and the stream closed
+        self.player.blockSignals(True)
         if self._vlc:
             self.player.release()
         self._server.unregister(self.stream)
+        if self._poller is not None:
+            self._poller.stop()  # before close(): no status calls on a gone handle
         self.stream.close(delete_files=not self._keep_files)
         return True

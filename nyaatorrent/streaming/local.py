@@ -33,7 +33,10 @@ def find_videos(path: str | os.PathLike[str]) -> list[VideoFile]:
         VideoFile(i, str(p.relative_to(base)), p.stat().st_size)
         for i, p in enumerate(files)
     ]
-    return sorted(videos, key=lambda v: v.path.lower())
+    from nyaatorrent.streaming.episodes import order_episodes  # noqa: PLC0415
+
+    # Same order as the episode list and torrents ("2" before "10", extras last)
+    return order_episodes(sorted(videos, key=lambda v: v.path.lower()))
 
 
 def has_videos(path: str | os.PathLike[str]) -> bool:

@@ -142,7 +142,10 @@ class TorrentWarmer(
         val handles = synchronized(this) { pool.values.map { it.handle } + taken.values }
         return handles.flatMap { h ->
             listOfNotNull(
-                runCatching { h.takeIf { it.isValid }?.status()?.name()?.ifBlank { null } }.getOrNull(),
+                // getName(), not status().name(): libtorrent 2 only fills the
+                // status's name when asked (query_name), so that one is always ""
+                // and cache trimming deleted the warm torrent's files
+                runCatching { h.takeIf { it.isValid }?.getName()?.ifBlank { null } }.getOrNull(),
                 TorrentEngine.partFileName(h),
             )
         }.toSet()

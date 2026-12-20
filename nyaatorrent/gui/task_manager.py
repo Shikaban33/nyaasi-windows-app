@@ -10,6 +10,7 @@ import traceback
 from collections import deque
 from typing import Any
 
+import libtorrent as lt
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal
 
 from nyaatorrent.backend.search import search
@@ -115,6 +116,10 @@ class DownloadJob(BaseTask):
         self._cancel_requested = threading.Event()
         self._stop_requested = threading.Event()  # app closing: keep the files
         self._paused = threading.Event()
+        # Resumed while all download slots are taken: kept paused (shown as
+        # queued) until one is free, see TaskManager._dispatch_downloads
+        self._held = threading.Event()
+        self._last_payload: dict | None = None
 
     def request_cancel(self) -> None:
         """Ask the job to stop and delete the partial files; safe to call from
@@ -131,12 +136,47 @@ class DownloadJob(BaseTask):
         else:
             self._paused.clear()
 
+    def set_held(self, held: bool) -> None:
+        if held:
+            self._held.set()
+        else:
+            self._held.clear()
+
+    def _wants_pause(self) -> bool:
+        return self._paused.is_set() or self._held.is_set()
+
     def _sync_pause(self, torrent_id: str, applied: bool) -> bool:
         """Apply a pause/resume request to the torrent; returns the new state."""
-        wanted = self._paused.is_set()
+        # Waiting for a slot doesn't stop one that is being watched: paused, it
+        # has no peers and the player would wait for good (a pause by the user
+        # still applies)
+        wanted = self._paused.is_set() or (
+            self._held.is_set() and not self.torrent_service.is_watched(torrent_id)
+        )
         if wanted != applied:
             self.torrent_service.set_paused(torrent_id, wanted)
         return wanted
+
+    def _emit_changed(self, payload: dict) -> None:
+        """emit_progress, but not the same report again (paused and waiting
+        ones would otherwise repaint their row 4 times a second)."""
+        if payload != self._last_payload:
+            self._last_payload = payload
+            self.emit_progress(payload)
+
+    def _emit_waiting(self, torrent_id: str, progress: float | None) -> None:
+        payload: dict[str, Any] = {
+            "status": "paused" if self._paused.is_set() else "queued",
+            "torrent_id": torrent_id,
+        }
+        if progress is not None and self._paused.is_set():
+            payload["progress"] = progress
+        self._emit_changed(payload)
+
+    @staticmethod
+    def _raise_if_failed(status: dict) -> None:
+        if status.get("error"):
+            raise RuntimeError(f"Download stopped: {status['error']}")
 
     def _check_cancelled(self) -> None:
         if self._cancel_requested.is_set():
@@ -155,9 +195,12 @@ class DownloadJob(BaseTask):
 
         try:
             self._check_cancelled()
-            torrent_id = self.torrent_service.add_magnet(self.magnet, self.save_path)
-            self.emit_progress({"status": "queued", "torrent_id": torrent_id})
-            paused = self._sync_pause(torrent_id, False)
+            # Added paused when it should be: it never connects meanwhile
+            paused = self._wants_pause()
+            torrent_id = self.torrent_service.add_magnet(
+                self.magnet, self.save_path, paused=paused
+            )
+            self._emit_changed({"status": "queued", "torrent_id": torrent_id})
 
             while not self.torrent_service.has_metadata(torrent_id):
                 self._check_cancelled()
@@ -165,13 +208,14 @@ class DownloadJob(BaseTask):
                 if paused:
                     # No timeout while paused
                     metadata_deadline = time.monotonic() + self.metadata_timeout
-                    self.emit_progress({"status": "paused", "torrent_id": torrent_id})
+                    self._emit_waiting(torrent_id, None)
                     time.sleep(0.25)
                     continue
                 if time.monotonic() > metadata_deadline:
                     raise TimeoutError("Metadata timeout (no peers found)")
                 status = self.torrent_service.status(torrent_id)
-                self.emit_progress(
+                self._raise_if_failed(status)
+                self._emit_changed(
                     {
                         "status": "fetching_metadata",
                         "torrent_id": torrent_id,
@@ -190,15 +234,14 @@ class DownloadJob(BaseTask):
                 st = self.torrent_service.status(torrent_id)
                 if st["is_finished"]:
                     break
+                self._raise_if_failed(st)
                 if paused:
-                    self.emit_progress(
-                        {
-                            "status": "paused",
-                            "torrent_id": torrent_id,
-                            "progress": st["progress"],
-                        }
-                    )
+                    self._emit_waiting(torrent_id, st["progress"])
                     time.sleep(0.25)
+                    continue
+                if st["state"] == lt.torrent_status.checking_resume_data:
+                    # Reads 0% for a moment: don't flash the bar back to 0
+                    time.sleep(0.1)
                     continue
 
                 downloaded = st["total_done"]
@@ -208,7 +251,7 @@ class DownloadJob(BaseTask):
                 else:
                     eta = "∞"
 
-                self.emit_progress(
+                self._emit_changed(
                     {
                         "status": "downloading",
                         "torrent_id": torrent_id,
@@ -284,6 +327,12 @@ class TaskManager(QObject):
         self._download_max_concurrent = 2
         # Paused downloads (running or still queued) don't take a slot
         self._download_paused: set[object] = set()
+        # Running, unpaused downloads in the order they got going: the first
+        # max_concurrent download, the rest are held (resumed while every
+        # slot was taken, or the limit was lowered) until a slot frees up
+        self._download_order: list[object] = []
+        # Finished downloading (kept only while someone watches it): no slot
+        self._download_done: set[object] = set()
 
     def submit_search(
         self,
@@ -318,6 +367,8 @@ class TaskManager(QObject):
         job = self._download_running.get(task_id)
         if job:
             job.set_paused(paused)
+            if not paused and task_id not in self._download_order:
+                self._download_order.append(task_id)  # last in line
         self._dispatch_downloads()
 
     def set_max_concurrent_downloads(self, value: int) -> None:
@@ -339,6 +390,8 @@ class TaskManager(QObject):
 
     def shutdown(self, timeout_ms: int = 3000) -> None:
         self._download_pending.clear()
+        # Before the jobs stop (and take their torrents out of the session)
+        self.torrent_service.save_resume_data()
         for job in self._download_running.values():
             job.request_stop()  # unfinished downloads continue next time
         self.torrent_service.shutdown()
@@ -347,10 +400,14 @@ class TaskManager(QObject):
 
     def _dispatch_downloads(self) -> None:
         while True:
-            busy = sum(
-                task_id not in self._download_paused
-                for task_id in self._download_running
-            )
+            self._download_order = [
+                task_id
+                for task_id in self._download_order
+                if task_id in self._download_running
+                and task_id not in self._download_paused
+                and task_id not in self._download_done
+            ]
+            busy = len(self._download_order)
             # Paused ones start at once (added, but paused: they take no slot),
             # so cancelling one still cleans up its partial files
             waiting = next(
@@ -360,13 +417,24 @@ class TaskManager(QObject):
             if waiting is None and busy < self._download_max_concurrent:
                 waiting = next(iter(self._download_pending), None)
             if waiting is None:
-                return
+                break
             self._download_pending.remove(waiting)
             task_id, magnet, save_path = waiting
             job = DownloadJob(task_id, self.torrent_service, magnet, save_path)
             job.set_paused(task_id in self._download_paused)
+            job.signals.result.connect(self._on_download_result)
             self._download_running[task_id] = job
+            if task_id not in self._download_paused:
+                self._download_order.append(task_id)
             self._start_job(self.download_pool, job)
+        for index, task_id in enumerate(self._download_order):
+            self._download_running[task_id].set_held(
+                index >= self._download_max_concurrent
+            )
+
+    def _on_download_result(self, _task_type: str, task_id: object, _r: object) -> None:
+        self._download_done.add(task_id)
+        self._dispatch_downloads()
 
     def _start_job(self, pool: QThreadPool, job: BaseTask) -> None:
         self._active[job.task_id] = {"type": job.task_type, "job": job}
@@ -386,4 +454,5 @@ class TaskManager(QObject):
         if task_type == "download":
             self._download_running.pop(task_id, None)
             self._download_paused.discard(task_id)
+            self._download_done.discard(task_id)
             QTimer.singleShot(0, self._dispatch_downloads)

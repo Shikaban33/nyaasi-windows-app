@@ -1,4 +1,4 @@
-.PHONY: help setup run run_ui sync build fix clean
+.PHONY: help setup run run_ui sync build fix clean test test_slow
 
 help:
 	@echo "Available commands:"
@@ -7,6 +7,7 @@ help:
 	@echo "  make sync    - Update dependencies after pulling new changes"
 	@echo "  make build   - Build the standalone .exe into dist/"
 	@echo "  make fix     - Format code and sort imports with ruff"
+	@echo "  make test    - Run the fast test suite (NYAATORRENT_SLOW=1 for integration tests)"
 	@echo "  make clean   - Remove build artifacts"
 
 setup:
@@ -30,6 +31,12 @@ sync:
 
 build:
 	uv run python scripts/build_exe.py
+
+test:
+	uv run --no-sync python -m unittest discover -s tests -v
+
+test_slow:
+	NYAATORRENT_SLOW=1 uv run --no-sync python -m unittest discover -s tests -v
 
 fix:
 	@echo "Formatting code..."

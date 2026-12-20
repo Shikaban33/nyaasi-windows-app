@@ -55,6 +55,8 @@ class OsdLabel(QLabel):
 
     def show_message(self, text: str, over: QWidget) -> None:
         """Show `text` near the top-right corner of the widget `over`."""
+        if not shiboken6.isValid(over):
+            return
         self.setText(text)
         self.adjustSize()
         corner = over.mapToGlobal(QPoint(over.width(), 0))
@@ -164,6 +166,8 @@ class AutoHideBar(QWidget):
 
     def _set_cursor_hidden(self, hidden: bool) -> None:
         for widget in self._cursor_widgets:
+            if not shiboken6.isValid(widget):
+                continue  # deleted meanwhile
             if hidden:
                 widget.setCursor(Qt.CursorShape.BlankCursor)
             else:
@@ -256,7 +260,7 @@ class SubtitleOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self._video = video
+        self._video: QWidget | None = video
         self._settings = settings  # read live: changes apply to the next line
         self._lines: list[str] = []
         self._font = QFont()
@@ -266,7 +270,7 @@ class SubtitleOverlay(QWidget):
 
     def set_text(self, text: str) -> None:
         lines = [line for line in text.split("\n") if line.strip()]
-        if lines == self._lines:
+        if lines == self._lines or self._video is None:
             return
         self._lines = lines
         self._style = SubtitleStyle.from_settings(self._settings)
@@ -281,10 +285,20 @@ class SubtitleOverlay(QWidget):
         else:
             self.place()
 
+    def detach(self) -> None:
+        """Stop following the video and its window for good, and hide (the
+        player is stopping; it is deleted later)."""
+        self._lines = []
+        video, self._video = self._video, None
+        if video is not None and shiboken6.isValid(video):
+            video.removeEventFilter(self)
+        self._video_gone()
+
     def _video_gone(self) -> bool:
         """True (and stop following the window) once the video widget is
-        deleted: the main window outlives the player and keeps sending events."""
-        if shiboken6.isValid(self._video):
+        deleted or detached: the main window outlives the player and keeps
+        sending events."""
+        if self._video is not None and shiboken6.isValid(self._video):
             return False
         if self._window is not None and shiboken6.isValid(self._window):
             self._window.removeEventFilter(self)

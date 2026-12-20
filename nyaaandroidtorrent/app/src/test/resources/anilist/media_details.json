@@ -1,0 +1,25 @@
+{
+  "siteUrl": "https://anilist.co/anime/154587",
+  "idMal": 52991,
+  "title": {
+    "romaji": "Sousou no Frieren",
+    "english": "Frieren: Beyond Journey's End",
+    "native": "Sousou no Frieren (native)"
+  },
+  "coverImage": {
+    "extraLarge": "https://img.example/xl.jpg",
+    "large": "https://img.example/l.jpg",
+    "color": "#d6e4a1"
+  },
+  "description": null,
+  "format": "TV_SHORT",
+  "episodes": 28,
+  "duration": 24,
+  "status": "NOT_YET_RELEASED",
+  "season": "FALL",
+  "seasonYear": 2023,
+  "averageScore": 90,
+  "genres": ["Adventure", "Drama", "Fantasy"],
+  "studios": { "nodes": [{ "name": "Madhouse" }, { "name": "Other" }] },
+  "nextAiringEpisode": { "episode": 5, "timeUntilAiring": 3600 }
+}

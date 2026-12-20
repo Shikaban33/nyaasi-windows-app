@@ -117,7 +117,8 @@ query (${'$'}search: String) {
         }
     }
 
-    private fun parseDetails(m: JsonObject, fallback: String): AnimeInfo {
+    /** AniList's Media object as [AnimeInfo] ([fallback]: the title when it has none). Unit-tested. */
+    internal fun parseDetails(m: JsonObject, fallback: String): AnimeInfo {
         val titles = m.obj("title")
         val season = listOfNotNull(
             m.str("season")?.lowercase()?.replaceFirstChar { it.titlecase() },

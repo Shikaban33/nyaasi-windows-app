@@ -16,7 +16,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 
@@ -44,9 +44,16 @@ PREBUFFER = 5 * MB  # default: start of the file needed before playback starts
 METADATA_DIR_NAME = ".meta"
 POLL_INTERVAL = 0.05  # seconds between "is the piece here yet?" checks
 DEADLINE_REFRESH = 2.0  # seconds before re-sending deadlines while waiting
+# Deadlines of consecutive pieces are this far apart. Close together on
+# purpose: libtorrent only fetches pieces due within about a second in its
+# time-critical mode, and the rest are picked like any other piece of the
+# episode (same priority), so spacing them by the bitrate made seeks slower.
+DEADLINE_STEP_MS = 50
 # Preloading the next episode: deadlines this far out, so the playing episode's
-# pieces (100 ms+) always come first
+# pieces always come first. Set again every PREFETCH_REARM seconds: a passed
+# deadline would put them before the playing episode's later pieces.
 PREFETCH_DEADLINE_MS = 30_000
+PREFETCH_REARM = 5.0
 LOW_PRIORITY = 2  # file priority of a preloaded episode (playing one: 7)
 NEIGHBOUR_PRIORITY = 1  # files sharing a piece with those (see _apply_file_priorities)
 PRIORITY_WAIT = 2.0  # seconds, at most, for libtorrent to apply file priorities
@@ -56,7 +63,13 @@ RETRY_EVERY = 10.0  # seconds between attempts to clear a torrent error
 MAX_RETRIES = 3  # per episode; after that the error just stays on screen
 STALL_GRACE = 15.0  # seconds without peers or data before looking for more
 REANNOUNCE_EVERY = 30.0  # seconds between those lookups
+FINISHED_GRACE = 5.0  # seconds after a priority change before "finished" counts
 LAGGING_PIECE_GRACE = 15.0  # seconds buffering waits on the same pieces
+# Hold the rest of the episode back (low piece priorities) until playback can
+# start, see _startup_priorities. Off: in real swarms the start came later
+# with it (8-30 s against 6-7 s), and the read-ahead wasn't there yet when
+# the player read on (9-10 s stalls right after the first frame)
+STARTUP_HOLD_BACK = False
 CHECKING_STATES = {
     lt.torrent_status.checking_files,
     lt.torrent_status.checking_resume_data,
@@ -81,14 +94,16 @@ class VideoFile:
 
 
 def video_files_of(info: lt.torrent_info) -> list[VideoFile]:
-    """A torrent's video files sorted by path: its episodes, in order."""
+    """A torrent's video files in watching order (see order_episodes)."""
+    from nyaatorrent.streaming.episodes import order_episodes  # (imports this)
+
     files = info.files()
     videos = [
         VideoFile(i, files.file_path(i), files.file_size(i))
         for i in range(files.num_files())
         if PurePath(files.file_path(i)).suffix.lower() in VIDEO_EXTENSIONS
     ]
-    return sorted(videos, key=lambda v: v.path.lower())
+    return order_episodes(videos)
 
 
 def stream_params(magnet: str, save_dir: str) -> lt.add_torrent_params:
@@ -211,7 +226,17 @@ class StreamSession:
         # Fetch further ahead with a bigger buffer, so it stays ahead of playback
         self._read_ahead = max(READ_AHEAD, 3 * self._prebuffer)
         self._prefetched: int | None = None  # file index of the preloaded episode
+        self._prefetched_video: VideoFile | None = None
+        self._prefetch_armed = 0.0  # when its deadlines were last set
+        # Bumped whenever the deadlines are cleared (seek, switch, recheck), so
+        # every reader sends its own again
+        self._deadline_gen = 0
+        self._readers = threading.local()  # per server thread: see _schedule
         self._file_priorities: list[int] | None = None  # last applied (identity)
+        self._priority_lock = threading.Lock()
+        self._wants_changed = 0.0  # last priority change (see _wants_settled)
+        self._held_back: list[int] = []  # old read-ahead after a jump (_hold_back)
+        self._starting = False  # holding back all but the start (_startup_pieces)
         self._on_close = on_close
         self.shared = on_close is not None  # a download's torrent (see above)
         # Stuck-stream detection (see check_health)
@@ -256,7 +281,7 @@ class StreamSession:
     # ── Metadata and file selection ───────────────────────────────────────────
 
     def has_metadata(self) -> bool:
-        return bool(self.handle.status().has_metadata)
+        return bool(self.handle.status(0).has_metadata)
 
     def name(self) -> str:
         return self.handle.status().name or "Unknown"
@@ -275,18 +300,22 @@ class StreamSession:
         resuming; that part is downloaded before playback too.
         """
         self.handle.clear_piece_deadlines()  # drop the previous file's urgent pieces
+        self._deadline_gen += 1
         self._last_read_end = 0
-        self._prefetched = None
+        self._prefetched = self._prefetched_video = None
         self._retries = 0
-        was_finished = self.handle.status().is_finished
-        self.file = video
+        was_finished = self.handle.status(0).is_finished  # (0: the cheap fields)
+        # Back off a little: the resume estimate (time / duration) is rough
+        estimate = int(video.size * min(max(start_fraction, 0.0), 1.0))
+        with self._priority_lock:  # (prebuffer_status runs on another thread)
+            self._start_offset = max(0, estimate - self._prebuffer // 2)
+            self.file = video
+            self._starting = not self.shared  # (see _startup_pieces)
+            self._held_back = []  # (new file priorities reset those)
         if not self.shared:  # a download keeps getting all its files
             self._apply_file_priorities()
         if was_finished:
             self._find_peers_again()
-        # Back off a little: the resume estimate (time / duration) is rough
-        estimate = int(video.size * min(max(start_fraction, 0.0), 1.0))
-        self._start_offset = max(0, estimate - self._prebuffer // 2)
         self._prioritize_start()
 
     def _apply_file_priorities(self) -> None:
@@ -327,8 +356,9 @@ class StreamSession:
             unwanted.update(range(first, last + 1))
         unwanted -= wanted_pieces
         self._file_priorities = priorities
+        self._wants_changed = time.monotonic()
         self.handle.prioritize_files(priorities)
-        if unwanted:
+        if unwanted or self._starting:
             threading.Thread(
                 target=self._skip_pieces,
                 args=(priorities, sorted(unwanted)),
@@ -339,7 +369,8 @@ class StreamSession:
     def _skip_pieces(self, priorities: list[int], pieces: list[int]) -> None:
         """Second half of _apply_file_priorities. libtorrent applies file
         priorities in the background and then resets every piece priority from
-        them, so turn the pieces off once that's done."""
+        them, so turn the pieces off once that's done (and hold back the
+        playing episode's other pieces while it starts, see _startup_pieces)."""
         deadline = time.monotonic() + PRIORITY_WAIT
         try:
             while (
@@ -347,27 +378,85 @@ class StreamSession:
                 and time.monotonic() < deadline
             ):
                 time.sleep(0.02)
-            if self._file_priorities is priorities and not self._closed.is_set():
-                self.handle.prioritize_pieces([(piece, 0) for piece in pieces])
+            with self._priority_lock:
+                if self._file_priorities is not priorities or self._closed.is_set():
+                    return
+                changes = [(piece, 0) for piece in pieces]
+                if self._starting and not self._missing_start_pieces():
+                    # Already here (e.g. a warm torrent): playback can start
+                    # now, nothing to hold the rest back for
+                    self._starting = False
+                if self._starting:
+                    changes += self._startup_priorities()
+                if changes:
+                    self._wants_changed = time.monotonic()
+                    self.handle.prioritize_pieces(changes)
         except RuntimeError:
             pass  # closed meanwhile
+
+    def _startup_pieces(self) -> list[int]:
+        """The playing episode's pieces held back until playback can start:
+        all but what the player needs first (_start_pieces), so libtorrent
+        picks those first and the start isn't spread over the episode."""
+        video = self.file
+        if video is None or video.size <= 0:
+            return []
+        urgent = self._start_pieces()
+        return [p for p in self._piece_range(0, video.size) if p not in urgent]
+
+    def _startup_priorities(self) -> list[tuple[int, int]]:
+        """Piece priorities while starting (see _startup_pieces): low, never
+        0. With 0 the torrent wanted only a few pieces: the peers went
+        idle, it counted as finished once they were in (in a real swarm the
+        start stalled and the read-ahead never came). Piece priorities, not
+        file ones, so nothing goes to ".parts" (see _apply_file_priorities)."""
+        if not STARTUP_HOLD_BACK:
+            return []
+        # The read-ahead after the start position next (no deadlines: the start
+        # pieces still win), so it's partly here when the player reads on
+        ahead = set(self._piece_range(self._start_offset, self._read_ahead))
+        return [(p, 4 if p in ahead else 1) for p in self._startup_pieces()]
+
+    def _end_startup(self, video: VideoFile | None = None) -> None:
+        """Playback can start (or started): want the whole episode again.
+        With `video`: only if that's still the one selected."""
+        if not self._starting:
+            return
+        with self._priority_lock:
+            if not self._starting or (video is not None and self.file is not video):
+                return
+            self._starting = False
+            self._wants_changed = time.monotonic()
+            if not self._closed.is_set():
+                self.handle.prioritize_pieces(
+                    [(piece, 7) for piece in self._startup_pieces()]
+                )
 
     def _prioritize_start(self) -> None:
         """Deadlines for what the player reads first: the end, then the start
         (and the resume point)."""
         video = self.file
-        self._prioritize(max(0, video.size - TAIL_SIZE), TAIL_SIZE, first_ms=0)
-        self._prioritize(0, max(self._prebuffer, self._read_ahead))
+        # Needed before playback can start (see _start_pieces): all due now
+        urgent = list(self._piece_range(0, self._prebuffer))
         if self._start_offset:
-            self._prioritize(self._start_offset, self._prebuffer)
+            urgent += self._piece_range(self._start_offset, self._prebuffer)
+        urgent += self._piece_range(max(0, video.size - TAIL_SIZE), TAIL_SIZE)
+        self._set_deadlines(dict.fromkeys(urgent), 0, DEADLINE_STEP_MS)
 
     # ── Reading ───────────────────────────────────────────────────────────────
 
-    def read(self, offset: int, length: int) -> bytes:
+    def read(
+        self,
+        offset: int,
+        length: int,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> bytes:
         """Return up to `length` bytes at `offset`, waiting for them to download.
 
         May return fewer bytes than asked (never more than to the end of the
         current piece), so the caller can send data as soon as it arrives.
+        Raises StreamClosedError once the stream is closed, another episode
+        is selected, or `cancelled()` (checked while waiting) returns True.
         """
         video = self.file
         if video is None:
@@ -376,32 +465,24 @@ class StreamSession:
         if length <= 0:
             return b""
 
-        info = self._torrent_info()
-        request = info.map_file(video.index, offset, 1)
-        piece, start = request.piece, request.start
-        length = min(length, info.piece_size(piece) - start)
-
         try:
-            expected_end = self._last_read_end + self._read_ahead
-            if not (self._last_read_end <= offset <= expected_end):
-                # The player jumped (seek, or reading the file's index): drop the
-                # old deadlines so they don't compete with what is needed now.
-                self.handle.clear_piece_deadlines()
-                self._prefetched = None  # its deadlines went too: send them again
+            self._check_wanted(video, cancelled)
+            info = self._torrent_info()
+            request = info.map_file(video.index, offset, 1)
+            piece, start = request.piece, request.start
+            length = min(length, info.piece_size(piece) - start)
+            self._schedule(video, offset, piece)
             while True:
-                self._prioritize(offset, self._read_ahead)
-                last_refresh = time.monotonic()
-                while not self.handle.have_piece(piece):
-                    if self._closed.is_set():
-                        raise StreamClosedError("Stream closed")
-                    if time.monotonic() - last_refresh > DEADLINE_REFRESH:
-                        self._prioritize(offset, self._read_ahead)
-                        last_refresh = time.monotonic()
-                    time.sleep(POLL_INTERVAL)
+                self._wait_for_piece(video, offset, piece, cancelled)
                 try:
                     data = self._read_from_disk(video, offset, length)
-                    break
+                    if self.handle.have_piece(piece):
+                        break
+                    # A recheck started while we read (e.g. the file was cut
+                    # short and libtorrent filled it up with zeros): what we
+                    # read may be gone, so wait for the piece again
                 except OSError:
+                    self._check_wanted(video, cancelled)  # (closing deletes files)
                     # libtorrent has the piece but the file doesn't (deleted or
                     # cut short behind its back): check the data again, so
                     # what's gone is downloaded again, and wait for it
@@ -411,8 +492,136 @@ class StreamSession:
             # "invalid torrent handle": the stream was closed while we waited
             raise StreamClosedError("Stream closed") from exc
 
-        self._last_read_end = offset + len(data)
+        # Not wanted any more (e.g. the player seeked meanwhile): don't let it
+        # move the read position back, the next read would look like a jump
+        self._check_wanted(video, cancelled)
+        end = offset + len(data)
+        self._readers.end = end
+        if self.file is video:
+            self._last_read_end = end
         return data
+
+    def _check_wanted(
+        self, video: VideoFile, cancelled: Callable[[], bool] | None = None
+    ) -> None:
+        """Raise StreamClosedError if a read of `video` is no longer wanted."""
+        if self._closed.is_set():
+            raise StreamClosedError("Stream closed")
+        if self.file is not video:
+            # Another episode was selected: this one's pieces aren't wanted any
+            # more, and waiting on them would only hold the thread forever
+            raise StreamClosedError("Switched to another episode")
+        if cancelled is not None and cancelled():
+            raise StreamClosedError("Request cancelled")
+
+    def _schedule(self, video: VideoFile, offset: int, piece: int) -> None:
+        """Deadlines for a read at `offset`: the read-ahead window after it.
+
+        Not re-sent on every read (each is a call into libtorrent per piece):
+        only after a jump, when the deadlines were cleared, or once the
+        reader moved a quarter of the window on. Each server thread (one per
+        player connection) is tracked on its own, so two connections reading
+        at different places don't take each other for seeks.
+        """
+        self._end_startup()  # the player is reading: playback started
+        reader = self._readers
+        own = getattr(reader, "video", None) is video
+        last_end = reader.end if own else self._last_read_end
+        if not (last_end <= offset <= last_end + self._read_ahead) or self._skipped(
+            video, last_end, offset, piece
+        ):
+            # The player jumped (seek, or reading the file's index): drop the
+            # old deadlines so they don't compete with what is needed now.
+            self.handle.clear_piece_deadlines()
+            self._deadline_gen += 1
+            # Where the player is now, also for the next connection: else after
+            # quick seeks (each cancelled before any data) the last one would
+            # compare with the position before them, and might keep the
+            # deadlines of the one before
+            self._last_read_end = offset
+            self._prioritize(offset, self._read_ahead, first_ms=0)
+            self._hold_back(video, last_end, offset)
+            self._arm_prefetch(force=True)  # its deadlines went too
+        elif (
+            not own
+            or reader.gen != self._deadline_gen
+            or not reader.anchor <= piece < reader.anchor + self._window_step()
+        ):
+            self._prioritize(offset, self._read_ahead)
+        else:
+            return
+        reader.video, reader.gen, reader.anchor = video, self._deadline_gen, piece
+        reader.end = offset
+
+    def _hold_back(self, video: VideoFile, old: int, new: int) -> None:
+        """After a jump from `old` to `new`: the old read-ahead window's
+        pieces down to priority 1 until the next jump, so requests go to the
+        new position first instead of finishing the old window (all of the
+        episode is at the same priority otherwise). Piece priorities only:
+        the file keeps its priority, so nothing goes to ".parts"."""
+        if self.shared:
+            return  # (a download's priorities are the user's)
+        with self._priority_lock:
+            if self._starting or self.file is not video:
+                return
+            new_window = set(self._piece_range(new, self._read_ahead, video))
+            held = [
+                p
+                for p in self._piece_range(old, self._read_ahead, video)
+                if p not in new_window
+            ]
+            changes = [(p, 7) for p in self._held_back if p not in held]
+            changes += [(p, 1) for p in held]
+            self._held_back = held
+            if changes:
+                self.handle.prioritize_pieces(changes)
+
+    def _skipped(
+        self, video: VideoFile, last_end: int, offset: int, piece: int
+    ) -> bool:
+        """Whether a read at `offset` (in `piece`) jumped forward over data
+        that isn't here (a seek shorter than the read-ahead): then it's a
+        seek too, or the pieces before it, due earlier, would all come first.
+        Not when everything the player reads next is here already (the file's
+        index at the end, read while the start still downloads). Cheap for
+        sequential reads: only looks when the read skipped whole pieces."""
+        if last_end >= video.size:
+            return False
+        have = self.handle.have_piece
+        first = self._torrent_info().map_file(video.index, last_end, 1).piece
+        if piece <= first + 1 or all(have(p) for p in range(first, piece)):
+            return False
+        if not have(piece):
+            return True
+        # The piece itself is here, but is what follows it? (Else the player
+        # gets a little and then waits for the skipped pieces to come first)
+        return not all(
+            have(p) for p in self._piece_range(offset, self._read_ahead, video)
+        )
+
+    def _window_step(self) -> int:
+        """Pieces a reader moves on before its deadlines are sent again."""
+        piece_length = self._torrent_info().piece_length()
+        return max(1, self._read_ahead // piece_length // 4)
+
+    def _wait_for_piece(
+        self,
+        video: VideoFile,
+        offset: int,
+        piece: int,
+        cancelled: Callable[[], bool] | None,
+    ) -> None:
+        last_refresh = time.monotonic()
+        while not self.handle.have_piece(piece):
+            self._check_wanted(video, cancelled)
+            if time.monotonic() - last_refresh > DEADLINE_REFRESH:
+                # Still not here: send the deadlines again (e.g. a recheck or
+                # the priorities being applied reset them). Never with
+                # reset_piece_deadline: see _prebuffer_status
+                self._prioritize(offset, self._read_ahead, first_ms=0)
+                last_refresh = time.monotonic()
+            self._closed.wait(POLL_INTERVAL)
+        self._check_wanted(video)
 
     def _read_from_disk(self, video: VideoFile, offset: int, length: int) -> bytes:
         path = os.path.join(self._save_dir, video.path)
@@ -428,7 +637,7 @@ class StreamSession:
                     return data
             except FileNotFoundError:
                 pass
-            time.sleep(POLL_INTERVAL)
+            self._closed.wait(POLL_INTERVAL)
         raise OSError(f"Could not read {video.name} at offset {offset}")
 
     def set_duration(self, duration_ms: int) -> None:
@@ -447,27 +656,42 @@ class StreamSession:
         """Preload what `video` (the next episode) needs before it can play:
         its start and end. Low priority with late deadlines, so the playing
         episode keeps coming first. Switching to it then starts at once."""
-        if (
-            self._closed.is_set()
-            or self.file is None
-            or video.index == self.file.index
-            or self._prefetched == video.index
-        ):
+        if self._closed.is_set() or self.file is None or video.index == self.file.index:
             return
-        self._prefetched = video.index
         try:
+            if self._prefetched == video.index:
+                self._arm_prefetch()  # (called again and again by the player)
+                return
+            if self.shared and self.handle.file_priority(video.index) == 0:
+                # Not part of the download: a deadline would make libtorrent
+                # want it, and its data would end up in the ".parts" file
+                return
+            self._prefetched, self._prefetched_video = video.index, video
             if not self.shared:
                 was_finished = self.handle.status().is_finished
                 self._apply_file_priorities()
                 if was_finished:  # the playing episode is fully downloaded
                     self._find_peers_again()
-            for offset, length in (
-                (0, self._prebuffer),
-                (max(0, video.size - TAIL_SIZE), TAIL_SIZE),
-            ):
-                self._prioritize(offset, length, PREFETCH_DEADLINE_MS, video)
+            self._arm_prefetch(force=True)
         except RuntimeError:
             pass  # closed meanwhile
+
+    def _arm_prefetch(self, force: bool = False) -> None:
+        """(Re)set the preloaded episode's deadlines, PREFETCH_DEADLINE_MS out."""
+        video = self._prefetched_video
+        now = time.monotonic()
+        if (
+            video is None
+            or self._prefetched != video.index
+            or (not force and now - self._prefetch_armed < PREFETCH_REARM)
+        ):
+            return
+        self._prefetch_armed = now
+        for offset, length in (
+            (0, self._prebuffer),
+            (max(0, video.size - TAIL_SIZE), TAIL_SIZE),
+        ):
+            self._prioritize(offset, length, PREFETCH_DEADLINE_MS, video)
 
     def _find_peers_again(self) -> None:
         """Ask trackers and the DHT for peers now. A finished torrent (one that
@@ -503,6 +727,7 @@ class StreamSession:
             return self.problem
         self._next_health_check = now + HEALTH_CHECK_EVERY
         try:
+            self._arm_prefetch()
             self.problem = self._check_health(now)
         except RuntimeError:
             self.problem = ""  # closed meanwhile
@@ -548,7 +773,9 @@ class StreamSession:
                 self._last_write_retry = now
                 self.handle.unset_flags(lt.torrent_flags.upload_mode)
             return "can't write to the disk, retrying"
-        if st.is_finished:
+        if self._starting and not self._missing_start_pieces():
+            self._end_startup()  # (the player normally does, in prebuffer_status)
+        if st.is_finished and not self._starting and self._wants_settled(now):
             # Wants nothing although the episode isn't all here: something reset
             # its priorities, and the seeds left once it counted as finished
             log.warning("Stream %s stopped wanting its file, restarting", st.name)
@@ -558,6 +785,13 @@ class StreamSession:
         if self._rerequest_lagging_pieces(st, now):
             return "asking again for a slow piece"
         return self._check_peers(st, now)
+
+    def _wants_settled(self, now: float) -> bool:
+        """Whether what the stream wants has had time to apply: libtorrent
+        applies file priorities in the background, and a warm torrent taken
+        over counts as finished until then (as it does for a moment while
+        piece priorities change), which is no reason to restart anything."""
+        return now - self._wants_changed >= FINISHED_GRACE
 
     def _rerequest_lagging_pieces(self, st: lt.torrent_status, now: float) -> bool:
         """Buffering stuck on its last piece or two while data comes in fast:
@@ -610,10 +844,12 @@ class StreamSession:
         """Want the episode (and the preloaded one) again, the part being
         played first."""
         self._apply_file_priorities()
+        self._deadline_gen += 1  # readers send theirs again on their next read
         if self._last_read_end:
-            self._prioritize(self._last_read_end, self._read_ahead)
+            self._prioritize(self._last_read_end, self._read_ahead, first_ms=0)
         else:
             self._prioritize_start()
+        self._arm_prefetch(force=True)
 
     def _check_peers(self, st: lt.torrent_status, now: float) -> str:
         """Look for peers again when none sent anything for a while: the
@@ -646,29 +882,55 @@ class StreamSession:
         Returns (bytes downloaded, bytes needed, ready). Counts partly
         downloaded pieces too, since pieces of big releases can be 16 MB.
         """
-        video = self.file
+        video, start_offset = self.file, self._start_offset
         if video is None:
             return 0, 0, False
+        try:
+            return self._prebuffer_status(video, start_offset)
+        except RuntimeError:  # closed meanwhile
+            return 0, 0, False
+
+    def _prebuffer_status(
+        self, video: VideoFile, start_offset: int
+    ) -> tuple[int, int, bool]:
         info = self._torrent_info()
-        pieces = self._start_pieces()
+        pieces = self._start_pieces(video, start_offset)
         needed = sum(info.piece_size(piece) for piece in pieces)
         missing = {piece for piece in pieces if not self.handle.have_piece(piece)}
         done = needed - sum(info.piece_size(piece) for piece in missing)
-        for entry in self.handle.get_download_queue():
+        queue = self.handle.get_download_queue() if missing else []
+        for entry in queue:
             if entry["piece_index"] in missing:
                 # block state 2 = writing, 3 = finished; otherwise partial bytes
                 done += sum(
                     b["block_size"] if b["state"] >= 2 else b["bytes_progress"]
                     for b in entry["blocks"]
                 )
+        if self.file is not video:  # select() ran meanwhile: out of date
+            return 0, 0, False
+        if not missing:
+            self._end_startup(video)
+        # A missing start piece whose blocks are all requested may wait on a
+        # slow peer. Nothing to do about it here: libtorrent asks its fastest
+        # peers for those blocks too, once the piece is late by about the time
+        # a piece takes, counted from when the deadline was set.
+        # reset_piece_deadline + set_piece_deadline starts that count again,
+        # so asking again every few seconds keeps the piece stuck for good
+        # (measured: start in 60 s instead of 9 s).
         return done, needed, not missing
 
-    def _start_pieces(self) -> set[int]:
-        """Pieces needed before playback (see prebuffer_status)."""
-        video = self.file
-        pieces = set(self._piece_range(0, self._prebuffer))
-        pieces |= set(self._piece_range(self._start_offset, self._prebuffer))
-        pieces |= set(self._piece_range(max(0, video.size - TAIL_SIZE), TAIL_SIZE))
+    def _start_pieces(
+        self, video: VideoFile | None = None, start_offset: int | None = None
+    ) -> set[int]:
+        """Pieces needed before playback (see prebuffer_status), of `video`
+        (by default the selected file)."""
+        video = video or self.file
+        if start_offset is None:
+            start_offset = self._start_offset
+        tail = max(0, video.size - TAIL_SIZE)
+        pieces = set(self._piece_range(0, self._prebuffer, video))
+        pieces |= set(self._piece_range(start_offset, self._prebuffer, video))
+        pieces |= set(self._piece_range(tail, TAIL_SIZE, video))
         return pieces
 
     def _missing_start_pieces(self) -> set[int]:
@@ -690,17 +952,32 @@ class StreamSession:
     ) -> None:
         """Give the pieces covering [offset, offset+length) of `video` (by
         default the selected file) increasing deadlines."""
-        if self.file is None or self._closed.is_set():
+        current = self.file
+        if current is None or self._closed.is_set():
             return
-        for i, piece in enumerate(self._piece_range(offset, length, video)):
-            if not self.handle.have_piece(piece):
-                self.handle.set_piece_deadline(piece, first_ms + i * 50)
+        video = video or current
+        if video.index not in (current.index, self._prefetched):
+            # A deadline makes libtorrent want the piece even in a priority-0
+            # file, whose data would then go to ".parts" (see
+            # _apply_file_priorities): e.g. a read of the previous episode
+            return
+        pieces = self._piece_range(offset, length, video)
+        self._set_deadlines(pieces, first_ms, DEADLINE_STEP_MS)
+
+    def _set_deadlines(self, pieces: Iterable[int], first_ms: int, step: int) -> None:
+        # (libtorrent ignores pieces it already has: no need to ask have_piece
+        # first, a blocking call per piece)
+        for i, piece in enumerate(pieces):
+            self.handle.set_piece_deadline(piece, first_ms + i * step)
 
     def _torrent_info(self) -> lt.torrent_info:
         with self._lock:
             if self._info is None:
-                self._info = self.handle.torrent_file()
-                self._save_metadata(self._info)
+                info = self.handle.torrent_file()
+                if info is None:  # (RuntimeError, like a closed stream's handle)
+                    raise RuntimeError("The torrent's metadata isn't here yet")
+                self._info = info
+                self._save_metadata(info)
             return self._info
 
     def _save_metadata(self, info: lt.torrent_info) -> None:
@@ -716,11 +993,15 @@ class StreamSession:
     # ── Status and shutdown ───────────────────────────────────────────────────
 
     def stats(self) -> dict[str, float]:
-        st = self.handle.status()
+        video = self.file  # (select() may change it meanwhile, on another thread)
         downloaded = 0.0
-        if self.file is not None:
-            done = self.handle.file_progress(lt.torrent_handle.piece_granularity)
-            downloaded = done[self.file.index] / max(1, self.file.size) * 100
+        try:
+            st = self.handle.status()
+            if video is not None:
+                done = self.handle.file_progress(lt.torrent_handle.piece_granularity)
+                downloaded = done[video.index] / max(1, video.size) * 100
+        except RuntimeError:  # closed meanwhile
+            return {"speed_mb": 0.0, "peers": 0, "seeds": 0, "downloaded_pct": 0.0}
         return {
             "speed_mb": st.download_rate / 1024 / 1024,
             "peers": st.num_peers,

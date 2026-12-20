@@ -101,20 +101,84 @@ def _delete(entry: Path) -> bool:
         return False
 
 
+# A .meta file is kept this long even with no data of its torrent in the cache:
+# it may be from an episode list just opened, or a stream just starting
+META_GRACE = 60 * 60  # seconds
+
+
+def _metadata(cache_dir: Path) -> dict[Path, tuple[str, str]]:
+    """Saved .torrent files -> (torrent name, part file name)."""
+    import libtorrent as lt
+
+    found = {}
+    meta_dir = cache_dir / METADATA_DIR
+    if not meta_dir.is_dir():
+        return found
+    for path in meta_dir.iterdir():
+        if path.suffix != ".torrent":
+            continue
+        try:
+            info = lt.torrent_info(str(path))
+        except RuntimeError:
+            continue  # corrupt (or being written): stream_params deletes those
+        found[path] = (info.name(), f".{info.info_hashes().get_best()}.parts")
+    return found
+
+
 def prune_cache(cache_dir: Path, limit: int, keep: set[str] = frozenset()) -> int:
     """Delete the least recently used entries until the cache fits in `limit`
     bytes (0 empties it). Entries named in `keep` are never deleted. Returns the
-    bytes still used."""
-    entries = sorted(_entries(cache_dir), key=_last_used)  # oldest first
-    sizes = {entry: entry_size(entry) for entry in entries}
+    bytes still used.
+
+    A torrent's folder and its part file go together (when its metadata is
+    saved, which names both), so neither is left behind without the other.
+    Saved metadata of torrents no longer in the cache goes too (after a while,
+    see META_GRACE); temporary files in there as well."""
+    entries = _entries(cache_dir)
+    metadata = _metadata(cache_dir)
+    by_name = {entry.name: entry for entry in entries}
+    groups: dict[Path, list[Path]] = {entry: [entry] for entry in entries}
+    for name, part_name in metadata.values():
+        if name in by_name and part_name in by_name and name != part_name:
+            folder, part = by_name[name], by_name[part_name]
+            if part in groups and folder in groups:
+                groups[folder] += groups.pop(part)
+    units = list(groups.values())
+    sizes = {id(unit): sum(entry_size(entry) for entry in unit) for unit in units}
     used = sum(sizes.values())
-    for entry in entries:
+    units.sort(key=lambda unit: max(_last_used(entry) for entry in unit))
+    for unit in units:  # oldest first
         if used <= limit:
             break
-        if entry.name in keep:
+        if any(entry.name in keep for entry in unit):
             continue
-        if _delete(entry):
-            used -= sizes[entry]
+        if all([_delete(entry) for entry in unit]):
+            used -= sizes[id(unit)]
+        else:  # partly deleted: count what's left
+            used -= sizes[id(unit)] - sum(entry_size(e) for e in unit if e.exists())
     if limit == 0 and not keep:
         _delete(cache_dir / METADATA_DIR)  # emptied: drop the saved metadata too
+        return used
+    _prune_metadata(cache_dir, metadata, keep)
     return used
+
+
+def _prune_metadata(
+    cache_dir: Path, metadata: dict[Path, tuple[str, str]], keep: set[str]
+) -> None:
+    """Delete saved metadata of torrents with nothing left in the cache."""
+    meta_dir = cache_dir / METADATA_DIR
+    if not meta_dir.is_dir():
+        return
+    present = {entry.name for entry in _entries(cache_dir)} | set(keep)
+    old = time.time() - META_GRACE
+    for path in meta_dir.iterdir():
+        try:
+            if path.stat().st_mtime > old:
+                continue
+        except OSError:
+            continue
+        names = metadata.get(path)
+        if names is not None and present.intersection(names):
+            continue  # its torrent is still cached (or in use)
+        _delete(path)  # orphaned, corrupt or a leftover temporary file

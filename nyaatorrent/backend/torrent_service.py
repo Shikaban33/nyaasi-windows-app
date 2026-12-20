@@ -5,9 +5,16 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import libtorrent as lt
+
+# Resume data of unfinished downloads (one file per torrent), written when the
+# app closes: next time a download continues at once, without rechecking its
+# files or fetching its metadata again, and with the peers it knew
+RESUME_DIR = Path.home() / ".nyaatorrent_resume"
+RESUME_SAVE_TIMEOUT = 5.0  # seconds to wait for libtorrent at shutdown
 
 # Public trackers added to every torrent so we find more peers. Dead ones are
 # harmless: libtorrent just skips them.
@@ -24,6 +31,7 @@ EXTRA_TRACKERS = (
 DHT_BOOTSTRAP_NODES = ",".join(
     (
         "dht.libtorrent.org:25401",
+        "router.bittorrent.com:6881",
         "router.utorrent.com:6881",
         "dht.transmissionbt.com:6881",
         "router.bitcomet.com:6881",
@@ -51,10 +59,23 @@ class TorrentEntry:
     name: str = "Unknown"
     total_size: int = 0
     watchers: int = 0  # streams playing it while it downloads (see borrow)
+    resume_saved: bool = False  # resume data written (app closing)
 
 
 ADD_RETRIES = 15  # x ADD_RETRY_DELAY: how long to wait for a warm torrent to go
 ADD_RETRY_DELAY = 0.2
+# torrent_status::query_name (the Python binding doesn't export it)
+STATUS_QUERY_NAME = 64
+
+
+def _hash_key(info_hashes: Any) -> str:
+    """File name key of a torrent: its v1 info hash (what nyaa magnets carry),
+    else its v2 one."""
+    return str(info_hashes.v1 if info_hashes.has_v1() else info_hashes.v2)
+
+
+def _same_path(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
 
 def _active_limits(active_downloads: int) -> dict[str, int]:
@@ -69,6 +90,21 @@ def _create_session(active_downloads: int = 3) -> lt.session:
         "max_pex_peers": 50,
         "unchoke_slots_limit": 20,
         "request_timeout": 20,
+        # Peer lists from public trackers are full of dead addresses: give up
+        # on a silent one after 7s (default 15) so the connection attempt
+        # goes to the next candidate sooner.
+        "peer_connect_timeout": 7,
+        # Retry a peer that failed after 10s x its fail count (default 60s),
+        # and give up on it only after 5 failures (default 3). Small swarms
+        # (anime episodes) often have just a few seeds, which refuse us now
+        # and then (full); with the defaults such a seed is gone for minutes,
+        # or for good. The streaming engine's "reconnect known peers" toggles
+        # max_failcount relative to this value.
+        "min_reconnect_time": 10,
+        "max_failcount": 5,
+        # Hash with 2 threads (default 1): a restarted download without
+        # resume data rechecks its files, and fast downloads hash a lot
+        "hashing_threads": 2,
         # Ask every tracker for peers, not just the first one that answers
         "announce_to_all_trackers": True,
         "announce_to_all_tiers": True,
@@ -96,30 +132,53 @@ def _create_session(active_downloads: int = 3) -> lt.session:
 
 
 class TorrentService:
-    def __init__(self, active_downloads: int = 3) -> None:
+    def __init__(
+        self, active_downloads: int = 3, resume_dir: str | Path | None = None
+    ) -> None:
         self._lock = threading.RLock()
         self._session = _create_session(active_downloads)
         self._entries: dict[str, TorrentEntry] = {}
+        self._resume_dir = Path(resume_dir) if resume_dir else RESUME_DIR
 
     @property
     def session(self) -> lt.session:
         """The shared libtorrent session (also used for streaming)."""
         return self._session
 
-    def add_magnet(self, magnet: str, save_path: str) -> str:
+    def add_magnet(self, magnet: str, save_path: str, paused: bool = False) -> str:
+        """Add a download. paused: added paused and outside libtorrent's queue
+        (as set_paused(True) does), so it never connects before that."""
         os.makedirs(save_path, exist_ok=True)
 
         params = lt.parse_magnet_uri(magnet)
+        resumed = self._load_resume(params, save_path)
+        if resumed is not None:
+            # Keep the peers in the magnet (x.pe) as well
+            resumed.peers = list(resumed.peers) + [
+                p for p in params.peers if p not in resumed.peers
+            ]
+            resumed.trackers = list(resumed.trackers) + [
+                t for t in params.trackers if t not in resumed.trackers
+            ]
+            params = resumed
         params.save_path = save_path
         params.storage_mode = lt.storage_mode_t.storage_mode_sparse
         params.trackers = list(params.trackers) + [
             t for t in EXTRA_TRACKERS if t not in params.trackers
         ]
-        # libtorrent 2.0 otherwise hands back the handle of a torrent already
-        # in the session (one being streamed, or downloaded twice): the
-        # download would then use its folder, and removing or cancelling it
-        # (deleting files) would pull it from under the other one
-        params.flags |= lt.torrent_flags.duplicate_is_error
+        # Resume data carries the flags the torrent had when saved (paused
+        # ones too): start from the defaults (auto managed, so libtorrent's
+        # queue starts it) whichever way it was added.
+        # duplicate_is_error: libtorrent 2.0 otherwise hands back the handle
+        # of a torrent already in the session (one being streamed, or
+        # downloaded twice): the download would then use its folder, and
+        # removing or cancelling it (deleting files) would pull it from under
+        # the other one
+        params.flags = lt.torrent_flags.default_flags | (
+            lt.torrent_flags.duplicate_is_error
+        )
+        if paused:
+            params.flags &= ~lt.torrent_flags.auto_managed
 
         handle = self._add_when_free(params)
         with self._lock:
@@ -130,9 +189,101 @@ class TorrentService:
                 save_path=save_path,
                 handle=handle,
                 created_at=time.monotonic(),
-                name=params.name or "Unknown",
+                name=(params.ti.name() if params.ti else params.name) or "Unknown",
             )
             return torrent_id
+
+    # ── Resume data ───────────────────────────────────────────────────────────
+
+    def _resume_file(self, key: str) -> Path:
+        return self._resume_dir / f"{key}.resume"
+
+    def _load_resume(
+        self, magnet_params: lt.add_torrent_params, save_path: str
+    ) -> lt.add_torrent_params | None:
+        """The saved resume data of this torrent in this folder, or None."""
+        try:
+            key = _hash_key(magnet_params.info_hashes)
+            data = self._resume_file(key).read_bytes()
+        except (OSError, RuntimeError):
+            return None
+        try:
+            params = lt.read_resume_data(data)
+        except RuntimeError:
+            return None
+        # A copy elsewhere, or a broken file: download as usual (libtorrent
+        # checks what's on disk)
+        if _hash_key(params.info_hashes) != key or not _same_path(
+            params.save_path, save_path
+        ):
+            return None
+        return params
+
+    def _drop_resume(self, entry: TorrentEntry) -> None:
+        try:
+            self._resume_file(_hash_key(entry.handle.info_hashes())).unlink(
+                missing_ok=True
+            )
+        except (OSError, RuntimeError):
+            pass
+
+    def save_resume_data(self, timeout: float = RESUME_SAVE_TIMEOUT) -> None:
+        """Write the resume data of every unfinished download that has its
+        metadata (call when the app closes, before stopping the downloads).
+        Waits up to `timeout` seconds for libtorrent."""
+        with self._lock:
+            self._resume_attempted = True
+            pending: dict[str, TorrentEntry] = {}
+            # Nothing else reads the session's alerts: drop the old ones so
+            # a full queue can't lose ours
+            self._session.pop_alerts()
+            for entry in self._entries.values():
+                if entry.cancelled or entry.completed or entry.resume_saved:
+                    continue
+                try:
+                    if not entry.handle.is_valid():
+                        continue
+                    if not entry.handle.status(0).has_metadata:
+                        continue
+                    entry.handle.save_resume_data(
+                        lt.save_resume_flags_t.save_info_dict
+                        | lt.save_resume_flags_t.flush_disk_cache
+                    )
+                    pending[_hash_key(entry.handle.info_hashes())] = entry
+                except RuntimeError:
+                    continue
+            if not pending:
+                return
+            try:
+                self._resume_dir.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                return
+            deadline = time.monotonic() + timeout
+            while pending and time.monotonic() < deadline:
+                wait_ms = max(1, int((deadline - time.monotonic()) * 1000))
+                if self._session.wait_for_alert(min(wait_ms, 500)) is None:
+                    continue
+                for alert in self._session.pop_alerts():
+                    if isinstance(alert, lt.save_resume_data_alert):
+                        key = _hash_key(alert.params.info_hashes)
+                        entry = pending.pop(key, None)
+                        if entry is not None:
+                            self._write_resume(key, alert.params)
+                            entry.resume_saved = True
+                    elif isinstance(alert, lt.save_resume_data_failed_alert):
+                        try:
+                            pending.pop(_hash_key(alert.handle.info_hashes()), None)
+                        except RuntimeError:
+                            pass
+
+    def _write_resume(self, key: str, params: lt.add_torrent_params) -> None:
+        target = self._resume_file(key)
+        tmp = target.with_suffix(".tmp")
+        try:
+            tmp.write_bytes(lt.write_resume_data_buf(params))
+            os.replace(tmp, target)
+        except (OSError, RuntimeError):
+            pass
 
     def _add_when_free(self, params: lt.add_torrent_params) -> lt.torrent_handle:
         """Add the torrent. A warm one (see streaming.warmup) is removed just
@@ -202,6 +353,12 @@ class TorrentService:
                     entry.handle.unset_flags(lt.torrent_flags.auto_managed)
                     entry.handle.pause()
                 else:
+                    # libtorrent 2.0 may count 0 known peers worth trying
+                    # after a pause or recheck, and then never retries them;
+                    # any max_failcount change makes it recount
+                    failcount = self._session.get_settings()["max_failcount"]
+                    self._session.apply_settings({"max_failcount": failcount + 1})
+                    self._session.apply_settings({"max_failcount": failcount})
                     entry.handle.set_flags(lt.torrent_flags.auto_managed)
                     entry.handle.resume()
                     # Ask trackers and the DHT for peers again right away
@@ -220,6 +377,8 @@ class TorrentService:
             entry = self._entries.pop(torrent_id, None)
             if entry is None:
                 return
+            if delete_files:
+                self._drop_resume(entry)
             try:
                 if delete_files:
                     self._session.remove_torrent(
@@ -232,14 +391,16 @@ class TorrentService:
 
     def mark_complete(self, torrent_id: str) -> None:
         with self._lock:
-            self._get_entry(torrent_id).completed = True
+            entry = self._get_entry(torrent_id)
+            entry.completed = True
+            self._drop_resume(entry)
 
     def has_metadata(self, torrent_id: str) -> bool:
         with self._lock:
             entry = self._get_entry(torrent_id)
             self._raise_if_cancelled(entry)
             try:
-                return bool(entry.handle.status().has_metadata)
+                return bool(entry.handle.status(0).has_metadata)
             except Exception as exc:
                 self._map_handle_error(entry, exc)
 
@@ -264,13 +425,18 @@ class TorrentService:
             entry = self._get_entry(torrent_id)
             self._raise_if_cancelled(entry)
             try:
-                st = entry.handle.status()
+                # Only the cheap fields (+ name), not the piece bitfields and
+                # availability the default query builds: polled twice a second
+                st = entry.handle.status(STATUS_QUERY_NAME)
             except Exception as exc:
                 self._map_handle_error(entry, exc)
 
             if st.name:
                 entry.name = st.name
             return {
+                # A file or disk error (folder deleted or moved, disk full,
+                # no permission): libtorrent stops the torrent until resumed
+                "error": st.errc.message() if st.errc.value() else "",
                 "name": entry.name,
                 "progress": max(0.0, min(100.0, st.progress * 100.0)),
                 "download_rate": st.download_rate,
@@ -297,9 +463,12 @@ class TorrentService:
                 pass
 
     def shutdown(self) -> None:
-        """Stop everything. Unfinished downloads keep their files (they
-        continue next time, see gui.settings.load_downloads)."""
+        """Stop everything. Unfinished downloads keep their files and resume
+        data (they continue next time, see gui.settings.load_downloads)."""
         with self._lock:
+            # TaskManager.shutdown saves first; don't wait for libtorrent twice
+            if not getattr(self, "_resume_attempted", False):
+                self.save_resume_data()
             for torrent_id in list(self._entries):
                 self.remove(torrent_id)
             try:

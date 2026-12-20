@@ -85,8 +85,6 @@ class EpisodeList(QFrame):
         self._progress = progress
         self._on_play = on_play
         self._request_id = 0
-        self._signals = _Signals(self)
-        self._signals.done.connect(self._on_done)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 10, 0, 0)
@@ -125,8 +123,14 @@ class EpisodeList(QFrame):
         self._request_id += 1
         self.retry_btn.hide()
         self.status_label.setText("Getting the episode list from Nyaa...")
+        # The signals object belongs to the fetch, not to this list: the list
+        # can be deleted (search again, card closed) while the fetch runs, and
+        # emitting from a worker thread on an object being deleted is a crash.
+        # Qt drops the connection when the list goes away.
+        signals = _Signals()
+        signals.done.connect(self._on_done)
         QThreadPool.globalInstance().start(
-            _Fetch(self._request_id, self._result, self._cache_dir, self._signals)
+            _Fetch(self._request_id, self._result, self._cache_dir, signals)
         )
 
     def _on_done(self, request_id: int, episodes: object, error: str) -> None:

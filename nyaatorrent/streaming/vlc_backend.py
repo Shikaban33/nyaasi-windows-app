@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import atexit
 import ctypes
+import itertools
 import os
 import re
 import sys
+import tempfile
 import time
 import weakref
 from pathlib import Path
@@ -31,6 +33,8 @@ NETWORK_CACHE_MS = 3000  # torrent data comes in bursts: keep a little in hand
 POSITION_POLL_MS = 250
 AUDIO_RETRY_DELAY_MS = 1000
 REOPEN_SETTLE_S = 5.0  # longest the reopened media may take to reach its start
+START_HOLD_S = 10.0  # play() to Playing: the position doesn't go backwards
+PLAYING_HOLD_S = 1.0  # nor for this long after Playing is first reported
 _vlc: Any = None  # the python-vlc module, once loaded
 _load_error: str | None = None
 
@@ -42,22 +46,19 @@ _HW_FAILED = b"hardware acceleration picture allocation failed"
 # No audio device could be opened for this media (device busy, unplugged or
 # switching): the video plays silently unless the media is reopened.
 _AUDIO_FAILED = b"failed to create audio output"
-# Harmless errors not worth printing: Windows refusing the taskbar thumbnail
-# clip of the video window when it closes; the prefetch filter noting a read
-# while paused (it simply resumes reading).
-_QUIET_ERRORS = (b"SetThumbNailClip failed", b"reading while paused")
-_LOG_REPEATS = 3  # the same error printed at most this often per player
-_LOG_ERROR = 4  # libvlc_log_level LIBVLC_ERROR
-_SAFE_FORMAT_RE = re.compile(
-    rb"%(?:%|[-+ #0]*\d*(?:\.\d+)?(?:ll|l|h|I64)?[diouxXcspfgeE])"
-)
+LOG_POLL_MS = 500
+LOG_ROTATE_BYTES = 4 * 1024 * 1024  # a log file this big starts over
+_LOG_PREFIX = "nyaatorrent-vlc-"
+_IONBF = 4  # setvbuf: unbuffered, so every message is readable at once
+_STATE_ENDED, _STATE_ERROR = 6, 7  # libvlc_state_t
 # Software decoding unless NYAATORRENT_VLC_HW=1: VLC's D3D11VA decoding loses
 # frames on some GPUs (see _HW_FAILED), and any recent CPU decodes 1080p H.264
 # and HEVC easily. With hardware decoding on, a failure switches to software
 # for the rest of the session.
 _software_decoding = os.environ.get("NYAATORRENT_VLC_HW") != "1"
 _live_players: weakref.WeakSet[VlcMediaPlayer] = weakref.WeakSet()
-_vsnprintf: Any = None
+_crt: Any = None  # libVLC's C runtime (msvcrt), for its log file
+_log_ids = itertools.count(1)
 
 
 def _candidate_dirs() -> list[Path]:
@@ -124,32 +125,120 @@ def vlc_subtitle_options(_settings: dict[str, Any] | None = None) -> list[str]:
     ]
 
 
-def _format_log(fmt: bytes, args: Any) -> str:
-    """A libVLC log message as text. The C runtime's printf only knows the
-    plain conversions: a format with others (%zu, %*s...) is shown unformatted
-    rather than risk reading its arguments wrong."""
-    global _vsnprintf
-    if b"%" in _SAFE_FORMAT_RE.sub(b"", fmt):
-        return fmt.decode("utf-8", "replace")
-    if _vsnprintf is None:
-        _vsnprintf = ctypes.cdll.msvcrt._vsnprintf
-        _vsnprintf.argtypes = [
-            ctypes.c_char_p,
-            ctypes.c_size_t,
-            ctypes.c_char_p,
+def _c_runtime() -> Any:
+    """libVLC's C runtime (it's built against msvcrt): its log FILE must come
+    from the same runtime. A private handle, so these argtypes stay ours."""
+    global _crt
+    if _crt is None:
+        crt = ctypes.CDLL("msvcrt")
+        crt._wfopen.restype = ctypes.c_void_p
+        crt._wfopen.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+        crt.setvbuf.argtypes = [
             ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_size_t,
         ]
-    buffer = ctypes.create_string_buffer(1024)
-    _vsnprintf(buffer, len(buffer) - 1, fmt, args)
-    return buffer.value.decode("utf-8", "replace")
+        crt.fclose.argtypes = [ctypes.c_void_p]
+        _crt = crt
+        # Logs left by a session that crashed (the open ones of other running
+        # sessions can't be deleted and stay)
+        for stale in Path(tempfile.gettempdir()).glob(f"{_LOG_PREFIX}*.log"):
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+    return _crt
+
+
+class _VlcLog:
+    """libVLC's messages, written by libVLC itself into a temporary file that
+    the GUI thread reads.
+
+    No Python log callback (libvlc_log_set): it runs on VLC's threads for every
+    message and needs the GIL, and one of those threads owns VLC's video
+    window. Qt touching that window while holding the GIL (showing, moving or
+    resizing the player, fullscreen) waits for the window's thread, which waits
+    for the GIL: the whole app hangs. Writing the file involves no Python."""
+
+    def __init__(self, instance: Any) -> None:
+        self._instance = instance
+        self._fp: int | None = None  # the C FILE* libVLC writes to
+        self._reader: Any = None
+        self._path: Path | None = None
+        self._pending = b""  # a line not yet complete
+
+    def start(self) -> bool:
+        """Log into a new file (replacing the current one). False if it
+        couldn't be created: libVLC then keeps its current logger."""
+        path = Path(tempfile.gettempdir()) / (
+            f"{_LOG_PREFIX}{os.getpid()}-{next(_log_ids)}.log"
+        )
+        crt = _c_runtime()
+        fp = crt._wfopen(str(path), "wb")
+        if not fp:
+            return False
+        try:
+            reader = path.open("rb")
+        except OSError:
+            crt.fclose(fp)
+            path.unlink(missing_ok=True)
+            return False
+        crt.setvbuf(fp, None, _IONBF, 0)
+        # Replaces the previous logger, waiting out messages being written
+        self._instance.log_set_file(ctypes.cast(fp, _vlc.FILE_ptr))
+        old = (self._fp, self._reader, self._path)
+        self._fp, self._reader, self._path = fp, reader, path
+        self._pending = b""
+        self._discard(*old)
+        return True
+
+    def read_lines(self) -> list[bytes]:
+        """The complete messages written since the last call."""
+        if self._reader is None:
+            return []
+        try:
+            data = self._reader.read()
+        except OSError:
+            return []
+        if not data:
+            return []
+        lines = (self._pending + data).split(b"\n")
+        self._pending = lines.pop()
+        if self._reader.tell() > LOG_ROTATE_BYTES:
+            self.start()
+        return lines
+
+    def close(self) -> None:
+        """Stop logging (no message is written after this) and delete the
+        file. libVLC falls back to its console logger, silent with --quiet."""
+        if self._fp is not None:
+            self._instance.log_unset()
+        self._discard(self._fp, self._reader, self._path)
+        self._fp = self._reader = self._path = None
+
+    @staticmethod
+    def _discard(fp: int | None, reader: Any, path: Path | None) -> None:
+        if reader is not None:
+            reader.close()
+        if fp is not None:
+            _c_runtime().fclose(fp)
+        if path is not None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 @atexit.register
 def _stop_logging() -> None:
-    # A player never released still has VLC threads that log: they must not
-    # call into Python while the interpreter shuts down
+    # Players never released: close their log files so they're deleted
     for player in list(_live_players):
-        player._unset_log()
+        try:
+            player._unset_log()
+        except RuntimeError:  # its Qt side is already deleted: just the log
+            if player._log is not None:
+                player._log.close()
 
 
 class VlcVideoWidget(QWidget):
@@ -207,16 +296,27 @@ class VlcMediaPlayer(QObject):
     errorOccurred = Signal(QMediaPlayer.Error, str)
     tracksChanged = Signal()
     _event = Signal(int, float)  # from VLC's threads, handled on the GUI thread
-    _log_event = Signal(bytes)  # one of the errors above, from VLC's threads
 
     def __init__(self, parent: QObject, options: list[str]) -> None:
         super().__init__(parent)
         vlc = vlc_module()
-        # --quiet: no console logger (and FFmpeg's own stderr output off);
-        # VLC's messages go to _on_log instead
-        self._instance = vlc.Instance(["--quiet", "--no-video-title-show", *options])
-        self._log_cb = self._make_log_callback()
-        self._instance.log_set(self._log_cb, None)
+        # --quiet: the console logger (and FFmpeg's own stderr output) silent;
+        # VLC's messages go to a log file instead (see _VlcLog)
+        # Tests: NYAATORRENT_NO_AUDIO=1 plays into a dummy audio output. (Never
+        # mute tests with the volume: VLC applies volume and mute to Windows'
+        # per-app session, which Windows remembers for python.exe, so the real
+        # app would start silent)
+        no_audio = os.environ.get("NYAATORRENT_NO_AUDIO") == "1"
+        silent = ["--aout=adummy"] if no_audio else []
+        self._instance = vlc.Instance(
+            ["--quiet", "--no-video-title-show", *silent, *options]
+        )
+        self._log: _VlcLog | None = _VlcLog(self._instance)
+        try:
+            if not self._log.start():
+                self._log = None
+        except OSError:
+            self._log = None
         _live_players.add(self)
         self._mp = self._instance.media_player_new()
         self._mp.video_set_mouse_input(False)
@@ -226,6 +326,7 @@ class VlcMediaPlayer(QObject):
         self._status = QMediaPlayer.MediaStatus.NoMedia
         self._duration = 0
         self._last_position = 0
+        self._started = False  # play() called for this source yet
         self._loaded = False  # reported LoadedMedia for this source yet
         # After release() libVLC's objects are freed: touching them is an
         # access violation (events queued from VLC's threads still arrive)
@@ -244,10 +345,12 @@ class VlcMediaPlayer(QObject):
         # position stays put until then (or REOPEN_SETTLE_S)
         self._settle_target: int | None = None
         self._settle_deadline = 0.0
+        # Starting: VLC's clock jumps back to 0 once as playback begins, so
+        # the position doesn't go backwards until then (see position)
+        self._hold_until = 0.0
         self._audio_retried = False  # for this source
         self._source_id = 0  # bumped per setSource; stale retries check it
         self._event.connect(self._on_event, Qt.ConnectionType.QueuedConnection)
-        self._log_event.connect(self._on_log, Qt.ConnectionType.QueuedConnection)
         events = self._mp.event_manager()
         mapping = {
             vlc.EventType.MediaPlayerOpening: _OPENING,
@@ -263,6 +366,7 @@ class VlcMediaPlayer(QObject):
         }
         for vlc_type, kind in mapping.items():
             events.event_attach(vlc_type, self._forward, kind)
+        self._attached = list(mapping)
         self._poll = QTimer(self)
         self._poll.setInterval(POSITION_POLL_MS)
         self._poll.timeout.connect(self._emit_position)
@@ -271,6 +375,11 @@ class VlcMediaPlayer(QObject):
         self._tracks_timer.setSingleShot(True)
         self._tracks_timer.setInterval(300)
         self._tracks_timer.timeout.connect(self._refresh_tracks)
+        self._log_timer = QTimer(self)
+        self._log_timer.setInterval(LOG_POLL_MS)
+        self._log_timer.timeout.connect(self._read_log)
+        if self._log is not None:
+            self._log_timer.start()
 
     def _forward(self, event: Any, kind: int) -> None:  # on a VLC thread
         value = 0.0
@@ -280,36 +389,26 @@ class VlcMediaPlayer(QObject):
 
     # ── VLC's log ────────────────────────────────────────────────────────────
 
-    def _make_log_callback(self) -> Any:
-        player = weakref.ref(self)  # the callback mustn't keep the player alive
-        printed: dict[bytes, int] = {}  # format -> times printed
+    def _read_log(self) -> None:
+        if self._log is None:
+            return
+        for line in self._log.read_lines():
+            if line.startswith((_HW_FAILED, _AUDIO_FAILED)):
+                self._on_log(line)
 
-        @vlc_module().CallbackDecorators.LogCb
-        def on_log(_data: Any, level: int, _ctx: Any, fmt: bytes, args: Any) -> None:
-            # On VLC's threads, for every message: errors only, and quickly
-            if level < _LOG_ERROR or not fmt:
-                return
-            try:
-                if fmt.startswith((_HW_FAILED, _AUDIO_FAILED)):
-                    if (target := player()) is not None:
-                        target._log_event.emit(fmt)
-                elif not fmt.startswith(_QUIET_ERRORS):
-                    count = printed[fmt] = printed.get(fmt, 0) + 1
-                    if count <= _LOG_REPEATS:
-                        print(f"[vlc] {_format_log(fmt, args)}", file=sys.stderr)
-            except Exception:  # noqa: BLE001 (nothing may escape into libVLC)
-                pass
-
-        return on_log
+    def _drain_log(self) -> None:
+        # The stopped media's messages: not this source's problems
+        if self._log is not None:
+            self._log.read_lines()
 
     def _unset_log(self) -> None:
-        # Waits for callbacks in progress: none run after this
-        if self._log_cb is not None:
-            self._instance.log_unset()
-            self._log_cb = None
+        self._log_timer.stop()
+        if self._log is not None:
+            self._log.close()
+            self._log = None
 
     def _on_log(self, fmt: bytes) -> None:
-        if self._released or self._source.isEmpty():
+        if self._released or self._source.isEmpty() or self._restarting:
             return
         if fmt.startswith(_HW_FAILED) and not self._software:
             print(
@@ -348,6 +447,7 @@ class VlcMediaPlayer(QObject):
         self._restart_tracks = (self._mp.audio_get_track(), self._mp.video_get_spu())
         self._restarting = True
         self._mp.stop()
+        self._drain_log()
         self._open(self._source, position)
         self._mp.play()
 
@@ -366,7 +466,13 @@ class VlcMediaPlayer(QObject):
     def set_volume(self, volume: float) -> None:
         self._volume = round(volume * 100)
         if not self._released:
-            self._mp.audio_set_volume(self._volume)
+            self._apply_volume()
+
+    def _apply_volume(self) -> None:
+        # VLC turns its mute on at volume 0 and doesn't turn it off when the
+        # volume goes up again (and Windows remembers that mute for the app)
+        self._mp.audio_set_mute(self._volume == 0)
+        self._mp.audio_set_volume(self._volume)
 
     def setPlaybackRate(self, rate: float) -> None:  # noqa: N802
         if not self._released:
@@ -381,13 +487,16 @@ class VlcMediaPlayer(QObject):
         if self._released:
             return
         self._mp.stop()
+        self._drain_log()
         self._source = QUrl(url)
         self._source_id += 1
+        self._started = False
         self._loaded = False
         self._restarting = False
         self._restart_tracks = None
         self._restart_seek = None
         self._settle_target = None
+        self._hold_until = 0.0
         self._audio_retried = False
         self._duration = 0
         self._last_position = 0
@@ -415,9 +524,23 @@ class VlcMediaPlayer(QObject):
         media.release()
 
     def play(self) -> None:
-        if not self._released and not self._source.isEmpty():
-            self._mp.play()  # also resumes when paused
-            self._poll.start()
+        if self._released or self._source.isEmpty():
+            return
+        if self._mp.get_state().value in (_STATE_ENDED, _STATE_ERROR):
+            # VLC 3 ignores play() once the media ended: start it again, from
+            # a position chosen since (the seek bar) or from the beginning
+            position = self._last_position
+            start = position if 0 < position < self._duration - 1000 else 0
+            self._mp.stop()
+            self._drain_log()
+            self._open(self._source, start)
+            self._last_position = start
+            self._started = False
+        if not self._started:
+            self._hold_until = time.monotonic() + START_HOLD_S
+        self._started = True
+        self._mp.play()  # also resumes when paused
+        self._poll.start()
 
     def pause(self) -> None:
         if not self._released:
@@ -443,6 +566,8 @@ class VlcMediaPlayer(QObject):
         now = self._mp.get_time()
         if now is None or now < 0:
             return self._last_position
+        if now < self._last_position and time.monotonic() < self._hold_until:
+            return self._last_position
         if self._settle_target is not None:
             settled = abs(now - self._settle_target) < 2000
             if not settled and time.monotonic() < self._settle_deadline:
@@ -459,6 +584,10 @@ class VlcMediaPlayer(QObject):
             return
         if self._restarting:  # applied once the reopened media plays
             self._restart_seek = int(position)
+        elif not self._started and not self._source.isEmpty():
+            # Not playing yet (VLC would ignore the seek): start there, without
+            # first reading (and showing) the beginning
+            self._open(self._source, int(position))
         else:
             self._mp.set_time(int(position))
             if self._settle_target is not None:
@@ -472,6 +601,9 @@ class VlcMediaPlayer(QObject):
         self._released = True
         self._poll.stop()
         self._tracks_timer.stop()
+        events = self._mp.event_manager()
+        for vlc_type in self._attached:
+            events.event_detach(vlc_type)  # no more events queued from here
         self._mp.stop()
         self._unset_log()
         _live_players.discard(self)
@@ -538,9 +670,10 @@ class VlcMediaPlayer(QObject):
                 )
         elif kind == _PLAYING:
             # VLC ignores the volume until its audio output exists
-            self._mp.audio_set_volume(self._volume)
+            self._apply_volume()
             if not self._loaded:
                 self._loaded = True
+                self._hold_until = time.monotonic() + PLAYING_HOLD_S
                 self._update_duration()
                 self._set_status(status.LoadedMedia)
                 self._tracks_timer.start()

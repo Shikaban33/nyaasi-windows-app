@@ -157,6 +157,26 @@ class TorrentEngine(context: Context) {
 
     fun downloadRate(): Long = if (manager.isRunning) manager.downloadRate() else 0
 
+    /**
+     * Make libtorrent try the peers [handle] already knows again. It doesn't on
+     * its own: its count of peers worth trying stays 0 once the torrent was
+     * finished (or rechecked), and it gives up on peers that failed a few
+     * times, so a known seed is never retried and announces returning the same
+     * peers don't help. Any max_failcount change recounts; resuming retries the
+     * given-up ones. Only for torrents nobody else manages (streams).
+     */
+    fun reconnectKnownPeers(handle: TorrentHandle) {
+        runCatching {
+            if (!manager.isRunning || !handle.isValid) return
+            val name = settings_pack.int_types.max_failcount.swigValue()
+            val failCount = manager.settings()?.getInteger(name) ?: return
+            manager.applySettings(SettingsPack().setInteger(name, failCount + 1))
+            manager.applySettings(SettingsPack().setInteger(name, failCount))
+            handle.pause()
+            handle.resume()
+        }
+    }
+
     companion object {
         private const val REMOVE_WAIT_MS = 5_000L
         private const val DHT_BOOTSTRAP_NODES =

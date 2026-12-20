@@ -83,60 +83,102 @@ class SettingsStore(context: Context) {
     val state: StateFlow<AppSettings> = _state.asStateFlow()
     val current: AppSettings get() = _state.value
 
-    private fun load(): AppSettings {
-        val d = AppSettings()
-        return AppSettings(
-            dark = prefs.getBoolean("dark", d.dark),
-            uiScale = prefs.getInt("ui_scale", d.uiScale).takeIf { it in UI_SCALE_OPTIONS } ?: d.uiScale,
-            audioLanguage = prefs.getString("audio", null)?.takeIf { it in AUDIO_OPTIONS } ?: d.audioLanguage,
-            subtitleLanguage = prefs.getString("subtitles", null)?.takeIf { it in SUBTITLE_OPTIONS }
-                ?: d.subtitleLanguage,
-            autoPlayNext = prefs.getBoolean("auto_play_next", d.autoPlayNext),
-            playerEngine = prefs.getString("player_engine", null)?.takeIf { it in PLAYER_ENGINES }
-                ?: d.playerEngine,
-            prewarmTorrents = prefs.getBoolean("prewarm", d.prewarmTorrents),
-            liteMode = prefs.getBoolean("lite_mode", d.liteMode),
-            bufferMb = prefs.getInt("buffer_mb", d.bufferMb).takeIf { it in BUFFER_OPTIONS_MB } ?: d.bufferMb,
-            readAheadSeconds = prefs.getInt("read_ahead_s", d.readAheadSeconds)
-                .takeIf { it in READ_AHEAD_OPTIONS.values } ?: d.readAheadSeconds,
-            cacheGb = prefs.getInt("cache_gb", d.cacheGb).takeIf { it in CACHE_OPTIONS_GB } ?: d.cacheGb,
-            wifiOnlyDownloads = prefs.getBoolean("wifi_only", d.wifiOnlyDownloads),
-            maxDownloads = prefs.getInt("max_downloads", d.maxDownloads).coerceIn(1, 10),
-            category = prefs.getString("category", null)?.takeIf { it in Categories.all } ?: d.category,
-            subcategory = prefs.getString("subcategory", null) ?: d.subcategory,
-            filter = runCatching { SearchFilter.valueOf(prefs.getString("filter", "")!!) }
-                .getOrDefault(d.filter),
-            sort = runCatching { SortOption.valueOf(prefs.getString("sort", "")!!) }.getOrDefault(d.sort),
-            lastQuery = prefs.getString("last_query", null) ?: d.lastQuery,
-            searchHistory = prefs.getString("search_history", null)
-                ?.split('\n')?.filter { it.isNotBlank() }?.take(SEARCH_HISTORY_LIMIT)
-                ?: d.searchHistory,
-        )
-    }
+    private fun load(): AppSettings = parseSettings(object : SettingsReader {
+        override fun getBoolean(key: String, defaultValue: Boolean): Boolean = prefs.getBoolean(key, defaultValue)
+        override fun getInt(key: String, defaultValue: Int): Int = prefs.getInt(key, defaultValue)
+        override fun getString(key: String, defaultValue: String?): String? = prefs.getString(key, defaultValue)
+    })
 
     fun update(change: (AppSettings) -> AppSettings) {
         val s = change(_state.value)
         _state.value = s
-        prefs.edit()
-            .putBoolean("dark", s.dark)
-            .putInt("ui_scale", s.uiScale)
-            .putString("audio", s.audioLanguage)
-            .putString("subtitles", s.subtitleLanguage)
-            .putBoolean("auto_play_next", s.autoPlayNext)
-            .putString("player_engine", s.playerEngine)
-            .putBoolean("prewarm", s.prewarmTorrents)
-            .putBoolean("lite_mode", s.liteMode)
-            .putInt("buffer_mb", s.bufferMb)
-            .putInt("read_ahead_s", s.readAheadSeconds)
-            .putInt("cache_gb", s.cacheGb)
-            .putBoolean("wifi_only", s.wifiOnlyDownloads)
-            .putInt("max_downloads", s.maxDownloads)
-            .putString("category", s.category)
-            .putString("subcategory", s.subcategory)
-            .putString("filter", s.filter.name)
-            .putString("sort", s.sort.name)
-            .putString("last_query", s.lastQuery)
-            .putString("search_history", s.searchHistory.joinToString("\n"))
-            .apply()
+        val editor = prefs.edit()
+        writeSettings(s, object : SettingsWriter {
+            override fun putBoolean(key: String, value: Boolean) {
+                editor.putBoolean(key, value)
+            }
+            override fun putInt(key: String, value: Int) {
+                editor.putInt(key, value)
+            }
+            override fun putString(key: String, value: String) {
+                editor.putString(key, value)
+            }
+        })
+        editor.apply()
     }
 }
+
+// ── Pure parts of SettingsStore (unit-tested in SettingsTest) ────────────────
+
+/** The SharedPreferences reads [parseSettings] needs: lets it be tested without Android. */
+internal interface SettingsReader {
+    fun getBoolean(key: String, defaultValue: Boolean): Boolean
+    fun getInt(key: String, defaultValue: Int): Int
+    fun getString(key: String, defaultValue: String?): String?
+}
+
+/** The SharedPreferences writes [writeSettings] makes. */
+internal interface SettingsWriter {
+    fun putBoolean(key: String, value: Boolean)
+    fun putInt(key: String, value: Int)
+    fun putString(key: String, value: String)
+}
+
+/** The saved settings; anything missing or no longer offered falls back to its default. */
+internal fun parseSettings(p: SettingsReader): AppSettings {
+    val d = AppSettings()
+    return AppSettings(
+        dark = p.getBoolean("dark", d.dark),
+        uiScale = p.getInt("ui_scale", d.uiScale).takeIf { it in UI_SCALE_OPTIONS } ?: d.uiScale,
+        audioLanguage = p.getString("audio", null)?.takeIf { it in AUDIO_OPTIONS } ?: d.audioLanguage,
+        subtitleLanguage = p.getString("subtitles", null)?.takeIf { it in SUBTITLE_OPTIONS }
+            ?: d.subtitleLanguage,
+        autoPlayNext = p.getBoolean("auto_play_next", d.autoPlayNext),
+        playerEngine = p.getString("player_engine", null)?.takeIf { it in PLAYER_ENGINES }
+            ?: d.playerEngine,
+        prewarmTorrents = p.getBoolean("prewarm", d.prewarmTorrents),
+        liteMode = p.getBoolean("lite_mode", d.liteMode),
+        bufferMb = p.getInt("buffer_mb", d.bufferMb).takeIf { it in BUFFER_OPTIONS_MB } ?: d.bufferMb,
+        readAheadSeconds = p.getInt("read_ahead_s", d.readAheadSeconds)
+            .takeIf { it in READ_AHEAD_OPTIONS.values } ?: d.readAheadSeconds,
+        cacheGb = p.getInt("cache_gb", d.cacheGb).takeIf { it in CACHE_OPTIONS_GB } ?: d.cacheGb,
+        wifiOnlyDownloads = p.getBoolean("wifi_only", d.wifiOnlyDownloads),
+        maxDownloads = p.getInt("max_downloads", d.maxDownloads).coerceIn(1, 10),
+        category = p.getString("category", null)?.takeIf { it in Categories.all } ?: d.category,
+        subcategory = p.getString("subcategory", null) ?: d.subcategory,
+        filter = runCatching { SearchFilter.valueOf(p.getString("filter", "")!!) }
+            .getOrDefault(d.filter),
+        sort = runCatching { SortOption.valueOf(p.getString("sort", "")!!) }.getOrDefault(d.sort),
+        lastQuery = p.getString("last_query", null) ?: d.lastQuery,
+        searchHistory = p.getString("search_history", null)
+            ?.split('\n')?.filter { it.isNotBlank() }?.take(SEARCH_HISTORY_LIMIT)
+            ?: d.searchHistory,
+    )
+}
+
+/** Saves every setting (read back by [parseSettings]). */
+internal fun writeSettings(s: AppSettings, out: SettingsWriter) {
+    out.putBoolean("dark", s.dark)
+    out.putInt("ui_scale", s.uiScale)
+    out.putString("audio", s.audioLanguage)
+    out.putString("subtitles", s.subtitleLanguage)
+    out.putBoolean("auto_play_next", s.autoPlayNext)
+    out.putString("player_engine", s.playerEngine)
+    out.putBoolean("prewarm", s.prewarmTorrents)
+    out.putBoolean("lite_mode", s.liteMode)
+    out.putInt("buffer_mb", s.bufferMb)
+    out.putInt("read_ahead_s", s.readAheadSeconds)
+    out.putInt("cache_gb", s.cacheGb)
+    out.putBoolean("wifi_only", s.wifiOnlyDownloads)
+    out.putInt("max_downloads", s.maxDownloads)
+    out.putString("category", s.category)
+    out.putString("subcategory", s.subcategory)
+    out.putString("filter", s.filter.name)
+    out.putString("sort", s.sort.name)
+    out.putString("last_query", s.lastQuery)
+    out.putString("search_history", s.searchHistory.joinToString("\n"))
+}
+
+/** [history] after searching [term]: it moves (or goes) first, at most [SEARCH_HISTORY_LIMIT] kept. */
+internal fun addToSearchHistory(history: List<String>, term: String): List<String> =
+    (listOf(term) + history.filter { old -> old != term }).take(SEARCH_HISTORY_LIMIT)

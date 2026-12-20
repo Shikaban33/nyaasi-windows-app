@@ -232,6 +232,8 @@ class PlayerController(
 
     /** Start (or switch to) an episode, resuming where you left it. */
     fun play(video: VideoFile) {
+        // The Next button or an ended episode after closing: the player is gone
+        if (released) return
         saveProgress()
         episodeJob?.cancel()
         player.stop()
@@ -246,10 +248,11 @@ class PlayerController(
         val saved = library.progressFor(source.key, video.path)?.takeUnless { it.isFinished }
         val resumeMs = saved?.positionMs ?: 0L
         val fraction = if (saved != null && saved.durationMs > 0) resumeMs.toFloat() / saved.durationMs else 0f
-        _state.update { it.copy(current = video, phase = PlayerPhase.BUFFERING, message = "") }
+        _state.update { it.copy(current = video, phase = PlayerPhase.BUFFERING, message = "", stalled = false) }
         episodeJob = scope.launch {
             withContext(Dispatchers.IO) { source.select(video, fraction) }
-            // Download the beginning (and the resume point) before playing
+            // Download the beginning (and the resume point) before playing.
+            // bufferStatus() runs the stall watchdog too (status.problem)
             while (isActive) {
                 val status = withContext(Dispatchers.IO) { source.bufferStatus() }
                 _state.update { it.copy(status = status) }
@@ -268,11 +271,23 @@ class PlayerController(
             // Buffering may finish after the app went to the background: don't start then
             player.playWhenReady = !inBackground
             _state.update { it.copy(phase = PlayerPhase.PLAYING) }
-            // Keep the download stats fresh while playing
+            // Keep the download stats fresh while playing. The stall watchdog runs
+            // every tick (it rate-limits itself); the stats, which cost several
+            // libtorrent calls, every other tick and not while out of sight
+            var tick = 0
             while (isActive) {
-                delay(1000)
-                val status = withContext(Dispatchers.IO) { source.bufferStatus() }
-                _state.update { it.copy(status = status, stalled = player.playbackState == Player.STATE_BUFFERING) }
+                delay(STATUS_POLL_MS)
+                val full = tick++ % 2 == 0 && !inBackground
+                val (status, problem) = withContext(Dispatchers.IO) {
+                    (if (full) source.bufferStatus() else null) to streamHealth()
+                }
+                _state.update {
+                    it.copy(
+                        status = (status ?: it.status).copy(problem = problem),
+                        stalled = player.playbackState == Player.STATE_BUFFERING,
+                    )
+                }
+                if (!full) continue
                 // Near the end, start downloading the next episode
                 val next = nextEpisode()
                 val duration = player.duration
@@ -281,6 +296,17 @@ class PlayerController(
                 }
             }
         }
+    }
+
+    /**
+     * The stream's stall watchdog (StreamSession.checkHealth, which rate-limits
+     * itself): what's wrong, "" when fine. Off the main thread (it asks
+     * libtorrent). Never fails: the status loop must go on.
+     */
+    private fun streamHealth(): String {
+        val stream = (source as? TorrentSource)?.stream ?: return ""
+        if (stream.closed) return ""
+        return runCatching { stream.checkHealth() }.getOrDefault("")
     }
 
     fun nextEpisode(): VideoFile? {
@@ -373,22 +399,16 @@ class PlayerController(
      * subtitles, full ones win over "Signs & Songs"/forced tracks, as on Windows.
      */
     private fun findTrack(tracks: Tracks, type: Int, language: String?): TrackSelectionOverride? {
-        val codes = language?.let { TRACK_LANGUAGES[it] }.orEmpty()
         var partial: TrackSelectionOverride? = null
         for (group in tracks.groups) {
             if (group.type != type) continue
             for (i in 0 until group.length) {
                 if (!group.isTrackSupported(i)) continue
                 val format = group.getTrackFormat(i)
-                val lang = format.language?.lowercase().orEmpty()
-                val label = format.label?.lowercase().orEmpty()
-                val matches = language == null ||
-                    codes.any { lang == it || lang.startsWith("$it-") } ||
-                    label.contains(language.lowercase())
-                if (!matches) continue
+                if (!trackMatchesLanguage(format.language, format.label, language)) continue
                 val override = TrackSelectionOverride(group.mediaTrackGroup, i)
                 val isPartial = type == C.TRACK_TYPE_TEXT &&
-                    (PARTIAL_SUBS.containsMatchIn(label) || format.selectionFlags and C.SELECTION_FLAG_FORCED != 0)
+                    isPartialSubtitle(format.label, format.selectionFlags and C.SELECTION_FLAG_FORCED != 0)
                 if (!isPartial) return override
                 if (partial == null) partial = override
             }
@@ -437,8 +457,28 @@ class PlayerController(
 /** Start downloading the next episode when this much of the current one is left. */
 private const val PRELOAD_BEFORE_END_MS = 3 * 60_000L
 
+/** How often the playing episode's status (and the stall watchdog) is polled. */
+private const val STATUS_POLL_MS = 500L
+
 /** Subtitle tracks that only cover signs/songs (full subtitles are preferred). */
 private val PARTIAL_SUBS = Regex("sign|song|forced", RegexOption.IGNORE_CASE)
+
+/**
+ * Whether a track ([trackLanguage]: its ISO code, [trackLabel]: its title) is
+ * in [language], a [TRACK_LANGUAGES] name; any track matches a null language.
+ * Matches "jpn", "ja", "ja-JP", or a label naming the language. Unit-tested.
+ */
+internal fun trackMatchesLanguage(trackLanguage: String?, trackLabel: String?, language: String?): Boolean {
+    if (language == null) return true
+    val codes = TRACK_LANGUAGES[language].orEmpty()
+    val lang = trackLanguage?.lowercase().orEmpty()
+    val label = trackLabel?.lowercase().orEmpty()
+    return codes.any { lang == it || lang.startsWith("$it-") } || label.contains(language.lowercase())
+}
+
+/** A "Signs & Songs" or forced subtitle track: full subtitles are preferred over it. Unit-tested. */
+internal fun isPartialSubtitle(trackLabel: String?, forced: Boolean): Boolean =
+    PARTIAL_SUBS.containsMatchIn(trackLabel.orEmpty()) || forced
 
 private val DECODER_ERRORS = setOf(
     PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,

@@ -103,4 +103,7 @@ dependencies {
     implementation(libs.coil.network)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.android)
+
+    // JVM unit tests only (no device, no native libraries): see TESTING.md
+    testImplementation(libs.junit)
 }

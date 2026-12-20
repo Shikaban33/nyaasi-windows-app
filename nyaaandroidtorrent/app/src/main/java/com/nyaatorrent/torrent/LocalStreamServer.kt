@@ -87,6 +87,9 @@ class LocalStreamServer(private val stream: StreamSession) : Closeable {
             try {
                 // The whole request header must arrive in time, not just each byte
                 client.soTimeout = HEADER_TIMEOUT_MS
+                // The header goes out in its own small write: without this, Nagle's
+                // algorithm can hold it back (each seek is a new connection)
+                client.tcpNoDelay = true
                 val deadline = System.currentTimeMillis() + HEADER_TIMEOUT_MS
                 val input = BufferedInputStream(client.getInputStream())
                 val requestLine = readLine(input, deadline) ?: return
@@ -127,31 +130,11 @@ class LocalStreamServer(private val stream: StreamSession) : Closeable {
         }
 
         val size = video.size
-        var start = 0L
-        var end = size - 1
-        val range = headers["range"]
-        val partial = range != null
-        if (range != null) {
-            val match = RANGE.matchEntire(range) ?: return status(out, "416 Range Not Satisfiable", size)
-            val (from, to) = match.destructured
-            if (from.isEmpty()) {
-                // "bytes=-N": the last N bytes
-                start = maxOf(0L, size - (to.toLongOrNull() ?: return status(out, "416 Range Not Satisfiable", size)))
-            } else {
-                start = from.toLongOrNull() ?: return status(out, "416 Range Not Satisfiable", size)
-                if (to.isNotEmpty()) end = minOf(end, to.toLongOrNull() ?: end)
-            }
-            if (start >= size || start > end) return status(out, "416 Range Not Satisfiable", size)
-        }
-
-        val header = buildString {
-            append(if (partial) "HTTP/1.1 206 Partial Content\r\n" else "HTTP/1.1 200 OK\r\n")
-            append("Content-Type: ${mimeType(video.name)}\r\n")
-            append("Accept-Ranges: bytes\r\n")
-            append("Content-Length: ${end - start + 1}\r\n")
-            if (partial) append("Content-Range: bytes $start-$end/$size\r\n")
-            append("Connection: close\r\n\r\n")
-        }
+        val range = parseByteRange(headers["range"], size)
+            ?: return status(out, "416 Range Not Satisfiable", size)
+        val start = range.start
+        val end = range.end
+        val header = responseHeader(range, size, video.name)
         out.write(header.toByteArray(Charsets.US_ASCII))
         out.flush()
         if (method == "HEAD") return
@@ -185,8 +168,7 @@ class LocalStreamServer(private val stream: StreamSession) : Closeable {
     }
 
     private fun status(out: OutputStream, status: String, size: Long? = null) {
-        val extra = if (size != null) "Content-Range: bytes */$size\r\n" else ""
-        out.write("HTTP/1.1 $status\r\n${extra}Content-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+        out.write(statusHeader(status, size).toByteArray(Charsets.US_ASCII))
         out.flush()
     }
 
@@ -218,15 +200,59 @@ class LocalStreamServer(private val stream: StreamSession) : Closeable {
         const val MAX_LINE = 8 * 1024
         const val MAX_HEADERS = 64
         const val MAX_CONNECTIONS = 4
-        val RANGE = Regex("""bytes=(\d*)-(\d*)""")
-
-        fun mimeType(name: String): String = when (name.substringAfterLast('.').lowercase()) {
-            "mkv" -> "video/x-matroska"
-            "mp4", "m4v" -> "video/mp4"
-            "webm" -> "video/webm"
-            "avi" -> "video/x-msvideo"
-            "ts" -> "video/mp2t"
-            else -> "application/octet-stream"
-        }
     }
+}
+
+// ── Pure HTTP helpers (unit-tested in LocalStreamServerTest) ─────────────────
+
+private val RANGE_HEADER = Regex("""bytes=(\d*)-(\d*)""")
+
+/** Bytes [start]..[end] (inclusive) to send; [partial] when a Range header asked for them (206). */
+internal data class ByteRange(val start: Long, val end: Long, val partial: Boolean)
+
+/**
+ * The part of a [size]-byte file a Range header ([range], null when absent)
+ * asks for: one "bytes=a-b", "bytes=a-" or "bytes=-n" range. Null when it
+ * can't be served (416): malformed, several ranges, or starting past the end.
+ */
+internal fun parseByteRange(range: String?, size: Long): ByteRange? {
+    var start = 0L
+    var end = size - 1
+    if (range == null) return ByteRange(start, end, partial = false)
+    val match = RANGE_HEADER.matchEntire(range) ?: return null
+    val (from, to) = match.destructured
+    if (from.isEmpty()) {
+        // "bytes=-N": the last N bytes
+        start = maxOf(0L, size - (to.toLongOrNull() ?: return null))
+    } else {
+        start = from.toLongOrNull() ?: return null
+        if (to.isNotEmpty()) end = minOf(end, to.toLongOrNull() ?: end)
+    }
+    if (start >= size || start > end) return null
+    return ByteRange(start, end, partial = true)
+}
+
+/** The response header for sending [range] of the [size]-byte file [fileName]. */
+internal fun responseHeader(range: ByteRange, size: Long, fileName: String): String = buildString {
+    append(if (range.partial) "HTTP/1.1 206 Partial Content\r\n" else "HTTP/1.1 200 OK\r\n")
+    append("Content-Type: ${streamMimeType(fileName)}\r\n")
+    append("Accept-Ranges: bytes\r\n")
+    append("Content-Length: ${range.end - range.start + 1}\r\n")
+    if (range.partial) append("Content-Range: bytes ${range.start}-${range.end}/$size\r\n")
+    append("Connection: close\r\n\r\n")
+}
+
+/** A body-less response ([size]: the file size, for a 416's Content-Range). */
+internal fun statusHeader(status: String, size: Long? = null): String {
+    val extra = if (size != null) "Content-Range: bytes */$size\r\n" else ""
+    return "HTTP/1.1 $status\r\n${extra}Content-Length: 0\r\nConnection: close\r\n\r\n"
+}
+
+internal fun streamMimeType(name: String): String = when (name.substringAfterLast('.').lowercase()) {
+    "mkv" -> "video/x-matroska"
+    "mp4", "m4v" -> "video/mp4"
+    "webm" -> "video/webm"
+    "avi" -> "video/x-msvideo"
+    "ts" -> "video/mp2t"
+    else -> "application/octet-stream"
 }

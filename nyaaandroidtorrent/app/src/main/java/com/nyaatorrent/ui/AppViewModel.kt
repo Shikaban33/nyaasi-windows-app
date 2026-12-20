@@ -22,6 +22,7 @@ import com.nyaatorrent.torrent.StreamSession
 import com.nyaatorrent.torrent.VideoFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -147,8 +148,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             container.settings.update {
                 it.copy(
                     lastQuery = term,
-                    searchHistory = (listOf(term) + it.searchHistory.filter { old -> old != term })
-                        .take(com.nyaatorrent.data.SEARCH_HISTORY_LIMIT),
+                    searchHistory = com.nyaatorrent.data.addToSearchHistory(it.searchHistory, term),
                 )
             }
         }
@@ -300,6 +300,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var closing: Job? = null
     /** Torrent whose stream is being set up (between Watch and the player opening). */
     private var startingKey: String? = null
+    /** Episode to open once that stream is set up (a later tap on another episode wins). */
+    private var startingEpisode: String? = null
+    /** The stream being set up, if any: the next one waits for it (see watchMagnet). */
+    private var starting: Job? = null
+    /**
+     * Bumped by every new Watch and by closing the player: a stream that
+     * finishes setting up after that is closed instead of opened (the player
+     * popping up after you backed out, or the older of two taps winning).
+     */
+    private var startGeneration = 0
 
     /** Stream a search result (or the running download of it). */
     /** The search result last opened in the player: TV focus returns to it afterwards. */
@@ -331,16 +341,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // A second tap while the first is still starting (fetching the .torrent can
         // take seconds): both streams would share one libtorrent torrent, and the
         // first player, closed when the second opens, would remove it under the second
-        if (startKey == startingKey) return
+        if (startKey == startingKey) {
+            if (episodePath != null) startingEpisode = episodePath
+            return
+        }
         closePlayer()
         startingKey = startKey
+        startingEpisode = episodePath
+        val generation = startGeneration
         val previousClose = closing
-        viewModelScope.launch {
+        val previousStart = starting
+        starting = viewModelScope.launch {
             // The player just closed may still be removing this same torrent: taking
-            // it over now would hand the new stream a torrent removed a moment later
+            // it over now would hand the new stream a torrent removed a moment later.
+            // Same for a stream abandoned while it was still setting up
+            previousStart?.join()
             previousClose?.join()
+            var isDownload = false
             val source = runCatching {
-                withContext(Dispatchers.IO) {
+                // Not cancellable: a stream set up but dropped half-way would keep
+                // its torrent in libtorrent with nobody to close it
+                withContext(Dispatchers.IO + NonCancellable) {
                     val s = settings.value
                     val key = com.nyaatorrent.data.torrentKey(magnet)
                     // Marked watched first: a download finishing right now must not
@@ -365,18 +386,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         readAheadSeconds = s.readAheadSeconds,
                         existing = existing,
                     )
-                    if (existing != null) watchedDownload = key
+                    isDownload = existing != null
                     TorrentSource(stream, guessTitle(title))
                 }
             }.getOrElse {
-                val key = com.nyaatorrent.data.torrentKey(magnet)
-                if (watchedDownload != key) container.downloads.setWatched(key, false)
-                container.warmer.release(key)
-                if (startingKey == startKey) startingKey = null
+                if (watchedDownload != startKey) container.downloads.setWatched(startKey, false)
+                container.warmer.release(startKey)
+                if (generation == startGeneration) startingKey = null
                 return@launch
             }
-            if (startingKey == startKey) startingKey = null
-            openPlayer(source, episodePath)
+            if (generation != startGeneration) {
+                // Closed (or another Watch) while it was setting up: don't open it
+                if (watchedDownload != startKey) container.downloads.setWatched(startKey, false)
+                container.warmer.release(startKey)
+                val keep = settings.value.cacheGb > 0
+                withContext(Dispatchers.IO + NonCancellable) { runCatching { source.close(keepFiles = keep) } }
+                return@launch
+            }
+            startingKey = null
+            if (isDownload) watchedDownload = startKey
+            openPlayer(source, startingEpisode)
         }
     }
 
@@ -389,7 +418,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun openPlayer(source: PlaybackSource, episodePath: String? = null) {
         // Two Watch taps in a row: the first player (still starting when the
         // second was pressed) must not keep playing unseen
-        if (_player.value != null) closePlayer()
+        if (_player.value != null) closeCurrentPlayer()
         currentSource = source
         _player.value = PlayerController(
             getApplication(), source, container.library, container.settings, container.engine.streamDir,
@@ -399,6 +428,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun closePlayer() {
+        // A stream still setting up is dropped too (see startGeneration)
+        startGeneration++
+        startingKey = null
+        startingEpisode = null
+        closeCurrentPlayer()
+    }
+
+    private fun closeCurrentPlayer() {
         // The torrent may be warmed again (once libtorrent removed it)
         (currentSource as? TorrentSource)?.let { container.warmer.release(it.key) }
         _player.value?.release()?.let { closing = it }

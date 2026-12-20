@@ -36,12 +36,26 @@ class TorrentService : Service() {
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
         } else 0
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification("Starting downloads…", null), type)
+        // Already running: show the current progress again, not "Starting…" (every
+        // add/resume starts the service once more)
+        val shown = last ?: notification("Starting downloads…", null)
+        try {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, shown, type)
+        } catch (e: Exception) {
+            // Android 12+ refuses foreground starts from the background, Android 15
+            // once dataSync used up its 6 hours a day (ForegroundServiceStartNotAllowedException):
+            // downloads go on while the app is open, without the service
+            stopSelf()
+            return START_NOT_STICKY
+        }
         // A start can reach this instance after watch() ended (stopSelf is undone by
         // the new start): a finished job must not leave the service without a watcher
         if (job?.isActive != true) job = scope.launch { watch() }
         return START_NOT_STICKY
     }
+
+    /** The notification shown last (see onStartCommand). */
+    private var last: Notification? = null
 
     private suspend fun watch() {
         val downloads = (application as NyaaApp).container.downloads
@@ -58,10 +72,12 @@ class TorrentService : Service() {
                 if (percent != null) append("$percent% · ")
                 append("${formatBytes(speed)}/s")
             }
-            getSystemService(NotificationManager::class.java)
-                .notify(NOTIFICATION_ID, notification(title, text, percent))
+            val shown = notification(title, text, percent)
+            last = shown
+            runCatching { getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, shown) }
             delay(2000)
         }
+        last = null
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -89,7 +105,11 @@ class TorrentService : Service() {
     }
 
     // Android 15 limits background data sync to 6 hours a day
+    // (must stop within seconds, or Android ends the app)
     override fun onTimeout(startId: Int, fgsType: Int) {
+        job?.cancel()
+        last = null
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 

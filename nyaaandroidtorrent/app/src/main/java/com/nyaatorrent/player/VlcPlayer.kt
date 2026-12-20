@@ -58,10 +58,24 @@ class VlcPlayer(context: Context, options: List<String>) : SimpleBasePlayer(Loop
     private var viewAttached = false
     private var layout: VLCVideoLayout? = null
     private var released = false
+    /** Hardware (MediaCodec) decoding for this item; off after a failure retried in software. */
+    private var hwDecoding = true
+    private var softwareRetryUsed = false
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val vlcListener = MediaPlayer.EventListener { event -> onVlcEvent(event) }
 
     init {
-        vlc.setEventListener { event -> onVlcEvent(event) }
+        vlc.setEventListener(vlcListener)
+    }
+
+    /**
+     * Drop the VLC events still queued on the main looper: they belong to the
+     * media just stopped. Setting the listener again clears libVLC's handler
+     * (VLCObject.setEventListener). Without this a late EndReached of the old
+     * episode reached the new one: it was taken for the end and skipped ahead.
+     */
+    private fun dropQueuedEvents() {
+        if (!released) runCatching { vlc.setEventListener(vlcListener) }
     }
 
     // ── Video output ─────────────────────────────────────────────────────────
@@ -103,13 +117,26 @@ class VlcPlayer(context: Context, options: List<String>) : SimpleBasePlayer(Loop
             return
         }
         if (released) return
+        try {
+            handleVlcEvent(event)
+        } catch (e: RuntimeException) {
+            // A libVLC call failing here must not end the app (this runs on the main thread)
+        }
+    }
+
+    private fun handleVlcEvent(event: MediaPlayer.Event) {
+        // Nothing playing (stopped, failed): whatever still arrives is from the old media
+        if (!prepared) return
         when (event.type) {
-            MediaPlayer.Event.Opening -> if (prepared) playbackState = Player.STATE_BUFFERING
-            MediaPlayer.Event.Buffering -> if (prepared && playbackState != Player.STATE_ENDED) {
+            MediaPlayer.Event.Opening -> playbackState = Player.STATE_BUFFERING
+            MediaPlayer.Event.Buffering -> if (playbackState != Player.STATE_ENDED) {
                 playbackState = if (event.buffering >= 100f) Player.STATE_READY else Player.STATE_BUFFERING
             }
             MediaPlayer.Event.Playing -> {
-                if (!prepared) return // late event from a media already stopped
+                // libVLC starts anyway when play() came before the video surface was
+                // ready (it plays once the surface is there) or pause() came while it
+                // was still opening: pause again if it should be paused
+                if (!playWhenReady) vlc.pause()
                 playingSeen = true
                 readMediaInfo()
                 refreshTracks()
@@ -131,6 +158,18 @@ class VlcPlayer(context: Context, options: List<String>) : SimpleBasePlayer(Loop
                 playbackState = Player.STATE_ENDED
             }
             MediaPlayer.Event.EncounteredError -> {
+                if (hwDecoding && !softwareRetryUsed) {
+                    // Hardware decoders break on some files (and some devices): once per
+                    // episode, open it again from the same spot with software decoding
+                    softwareRetryUsed = true
+                    hwDecoding = false
+                    val position = positionMs()
+                    stopVlc()
+                    setTarget(position)
+                    handlePrepare()
+                    invalidateState()
+                    return
+                }
                 error = PlaybackException(
                     "VLC couldn't play this file. Try another release of the episode.",
                     null,
@@ -154,8 +193,13 @@ class VlcPlayer(context: Context, options: List<String>) : SimpleBasePlayer(Loop
     private fun refreshTracks() {
         val info = HashMap<Int, IMedia.Track>()
         vlc.media?.let { media ->
-            for (i in 0 until media.trackCount) media.getTrack(i)?.let { info[it.id] = it }
-            media.release() // getMedia() hands out a reference
+            // getMedia() hands out a reference: always give it back, or the Media is
+            // never freed and its finalizer throws (a crash at a random later time)
+            try {
+                for (i in 0 until media.trackCount) media.getTrack(i)?.let { info[it.id] = it }
+            } finally {
+                media.release()
+            }
         }
         val groups = ArrayList<Tracks.Group>()
         val spuIds = vlc.spuTracks.orEmpty().map { it.id }.filter { it >= 0 }
@@ -234,7 +278,9 @@ class VlcPlayer(context: Context, options: List<String>) : SimpleBasePlayer(Loop
             targetMs = -1 // VLC never reported reaching it: trust VLC
         }
         if (playbackState == Player.STATE_ENDED) return lastPositionMs
-        val time = if (prepared) vlc.time else -1
+        // Media3 asks for the position even after release (its final state reads
+        // it): a native call on the released player throws
+        val time = if (prepared && !released) runCatching { vlc.time }.getOrDefault(-1L) else -1L
         return if (time >= 0) time else lastPositionMs
     }
 
@@ -251,6 +297,8 @@ class VlcPlayer(context: Context, options: List<String>) : SimpleBasePlayer(Loop
         mediaItem = mediaItems.getOrNull(maxOf(0, startIndex))
         itemUid++
         error = null
+        hwDecoding = true
+        softwareRetryUsed = false
         durationMs = C.TIME_UNSET
         seekable = false
         tracks = Tracks.EMPTY
@@ -269,18 +317,37 @@ class VlcPlayer(context: Context, options: List<String>) : SimpleBasePlayer(Loop
 
     override fun handlePrepare(): ListenableFuture<*> {
         val uri = mediaItem?.localConfiguration?.uri ?: return DONE
+        if (released) return DONE
         error = null
         playingSeen = false
-        val media = Media(libVlc, uri)
-        val start = maxOf(0L, targetMs)
-        if (start > 0) media.addOption(":start-time=${start / 1000.0}")
-        media.addOption(":network-caching=$NETWORK_CACHE_MS")
-        media.addOption(":file-caching=$FILE_CACHE_MS")
-        vlc.media = media
-        media.release() // the player keeps its own reference
-        prepared = true
-        playbackState = Player.STATE_BUFFERING
-        if (playWhenReady) vlc.play()
+        dropQueuedEvents() // the last media's, if it ended or failed without a stop
+        try {
+            val media = Media(libVlc, uri)
+            try {
+                val start = maxOf(0L, targetMs)
+                if (start > 0) media.addOption(":start-time=${start / 1000.0}")
+                media.addOption(":network-caching=$NETWORK_CACHE_MS")
+                media.addOption(":file-caching=$FILE_CACHE_MS")
+                // Hardware first (VLC itself falls back to software if MediaCodec
+                // can't open the stream, e.g. 10-bit H.264); software only after a failure
+                media.setHWDecoderEnabled(hwDecoding, false)
+                vlc.media = media
+            } finally {
+                media.release() // the player keeps its own reference
+            }
+            prepared = true
+            playbackState = Player.STATE_BUFFERING
+            if (playWhenReady) vlc.play()
+        } catch (e: RuntimeException) {
+            // libVLC refused the media: an error to show, not a crash (this is the main thread)
+            prepared = false
+            playbackState = Player.STATE_IDLE
+            error = PlaybackException(
+                "VLC couldn't open this file.",
+                e,
+                PlaybackException.ERROR_CODE_UNSPECIFIED,
+            )
+        }
         return DONE
     }
 
@@ -351,7 +418,7 @@ class VlcPlayer(context: Context, options: List<String>) : SimpleBasePlayer(Loop
             // Each step on its own: if one throws, the rest must still run. A libVLC
             // object never released throws an AssertionError when the garbage
             // collector finalizes it, which crashes the app at some random later time
-            runCatching { stopVlc() }
+            runCatching { stopVlc(dropEvents = false) }
             runCatching { detachView() }
             released = true
             runCatching { vlc.release() }
@@ -360,10 +427,15 @@ class VlcPlayer(context: Context, options: List<String>) : SimpleBasePlayer(Loop
         return DONE
     }
 
-    private fun stopVlc() {
-        if (prepared) vlc.stop()
-        prepared = false
-        playingSeen = false
+    private fun stopVlc(dropEvents: Boolean = true) {
+        try {
+            if (prepared && !released) vlc.stop()
+        } finally {
+            // Even if stop() threw: positionMs() must not keep calling into VLC
+            prepared = false
+            playingSeen = false
+        }
+        if (dropEvents) dropQueuedEvents()
     }
 
     private companion object {
@@ -371,8 +443,10 @@ class VlcPlayer(context: Context, options: List<String>) : SimpleBasePlayer(Loop
         const val AUDIO_PREFIX = "vlc-a:"
         const val TEXT_PREFIX = "vlc-s:"
         const val SEEK_INCREMENT_MS = 10_000L
-        // Torrent data can arrive in bursts: keep a few seconds in hand
-        const val NETWORK_CACHE_MS = 5_000
+        // VLC buffers this much before it starts (and after each seek). Torrent data
+        // can arrive in bursts, but the local server already waits for each piece:
+        // 3 s smooths the bursts without holding the start back
+        const val NETWORK_CACHE_MS = 3_000
         const val FILE_CACHE_MS = 1_500
         const val TARGET_TOLERANCE_MS = 3_000L
         const val TARGET_TIMEOUT_MS = 4_000L
@@ -382,6 +456,10 @@ class VlcPlayer(context: Context, options: List<String>) : SimpleBasePlayer(Loop
             "--http-reconnect",
             "--audio-time-stretch",
             "--no-sub-autodetect-file", // only what's in the video file
+            // Software decoding (10-bit H.264 has no hardware decoder on phones):
+            // skip the deblocking filter on non-reference frames only, as VLC's
+            // app does on capable devices. Barely visible, much less CPU
+            "--avcodec-skiploopfilter=1",
         )
 
         val COMMANDS: Player.Commands = Player.Commands.Builder().addAll(

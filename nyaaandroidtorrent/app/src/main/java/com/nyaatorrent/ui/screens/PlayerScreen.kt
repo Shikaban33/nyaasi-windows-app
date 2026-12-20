@@ -228,7 +228,13 @@ fun PlayerScreen(controller: PlayerController, settings: AppSettings, onClose: (
 
         // VLC's video covers Media3's buffering spinner: show one on top
         if (controller.vlc != null && state.phase == PlayerPhase.PLAYING && state.stalled) {
-            CircularProgressIndicator(color = Night.primary, modifier = Modifier.align(Alignment.Center))
+            Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
+                CircularProgressIndicator(color = Night.primary)
+                if (state.status.problem.isNotEmpty()) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(state.status.problem, color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
+                }
+            }
         }
 
         // Connecting / buffering card
@@ -254,7 +260,7 @@ fun PlayerScreen(controller: PlayerController, settings: AppSettings, onClose: (
                         CircularProgressIndicator(color = Night.primary)
                         Spacer(Modifier.height(14.dp))
                         Text("Connecting to peers…", color = Color.White)
-                        Text("${s.peers} peers · ${formatBytes(s.speedBytes)}/s", color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp)
+                        Text("${s.peers} peers · ${formatBytes(s.speedBytes)}/s" + problemSuffix(s.problem), color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp)
                     }
                     else -> {
                         Text(state.current?.let { episodeLabel(it.name) } ?: "Buffering", color = Color.White, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -263,7 +269,8 @@ fun PlayerScreen(controller: PlayerController, settings: AppSettings, onClose: (
                         MoonProgress(fraction, Modifier.width(280.dp))
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            "Buffering ${(fraction * 100).toInt()}% · ${s.peers} peers · ${formatBytes(s.speedBytes)}/s",
+                            "Buffering ${(fraction * 100).toInt()}% · ${s.peers} peers · ${formatBytes(s.speedBytes)}/s" +
+                                problemSuffix(s.problem),
                             color = Color.White.copy(alpha = 0.7f), fontSize = 13.sp,
                         )
                     }
@@ -272,6 +279,9 @@ fun PlayerScreen(controller: PlayerController, settings: AppSettings, onClose: (
         }
     }
 }
+
+/** " · why the stream is stuck", or "" when it isn't. */
+private fun problemSuffix(problem: String): String = if (problem.isNotEmpty()) " · $problem" else ""
 
 /** Hide the system bars (and turn phones sideways) while the player is open. */
 @Composable

@@ -75,7 +75,8 @@ object NyaaClient {
         return results
     }
 
-    private fun toResult(f: Map<String, String>): SearchResult? {
+    /** One feed item's fields (tag name -> text) as a result; null without a title or hash. Unit-tested. */
+    internal fun toResult(f: Map<String, String>): SearchResult? {
         val name = f["title"]?.trim().orEmpty()
         val hash = f["nyaa:infoHash"]?.trim().orEmpty()
         if (name.isEmpty() || hash.isEmpty()) return null

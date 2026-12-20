@@ -164,6 +164,7 @@ class MainWindow(QMainWindow):
         self._stream_server: StreamServer | None = None
         self._player: PlayerView | None = None
         self._was_maximized = False  # window state to restore after fullscreen
+        self._closed = False  # closeEvent done: everything is shut down
 
         concurrent = int(self.settings["max_concurrent_downloads"])
         self.torrent_service = TorrentService(active_downloads=concurrent)
@@ -720,7 +721,10 @@ class MainWindow(QMainWindow):
                 keep.add(entry)
             handle = getattr(self._player.stream, "handle", None)  # not local files
             if handle is not None and not self._player.stream.closed:
-                keep.add(part_file_name(handle))  # its pieces shared with other files
+                try:  # its pieces shared with other files
+                    keep.add(part_file_name(handle))
+                except RuntimeError:
+                    pass  # the torrent went away meanwhile
         return keep
 
     def _prune_stream_cache(self) -> None:
@@ -916,8 +920,13 @@ class MainWindow(QMainWindow):
         if not result.magnet:
             return
         progress = self.library.last_watched(result.magnet)
-        hint = progress["episode"] if progress and not is_finished(progress) else None
-        self.warmer.warm(result.magnet, torrent_url(result), hint)
+        hint, fraction = None, 0.0
+        if progress and not is_finished(progress):
+            hint = progress["episode"]
+            duration = progress.get("duration") or 0
+            if duration > 0:  # warm the part it resumes at
+                fraction = (progress.get("position") or 0) / duration
+        self.warmer.warm(result.magnet, torrent_url(result), hint, fraction)
 
     def _on_card_expanded(self, card: ResultCard) -> None:
         """One open card at a time: fold the others in the same list."""
@@ -1120,6 +1129,9 @@ class MainWindow(QMainWindow):
         else:
             folder, handle = str(STREAM_CACHE_DIR), self.warmer.take(result.magnet)
             on_close = None
+        # Can take a moment: the same torrent stopped just before must be gone
+        # from the session first (engine.wait_until_removed)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             stream = StreamSession(
                 self.torrent_service.session,
@@ -1132,9 +1144,15 @@ class MainWindow(QMainWindow):
                 on_close=on_close,
             )
         except RuntimeError as exc:
+            error: RuntimeError | None = exc
+        else:
+            error = None
+        finally:
+            QApplication.restoreOverrideCursor()
+        if error is not None:
             if on_close is not None:
                 on_close()
-            QMessageBox.warning(self, "Can't stream", f"Couldn't start:\n{exc}")
+            QMessageBox.warning(self, "Can't stream", f"Couldn't start:\n{error}")
             return
         self._open_player(stream, result.name, result.magnet, episode)
 
@@ -1219,9 +1237,10 @@ class MainWindow(QMainWindow):
         entry = self._player.cache_entry()
         if entry is not None:
             mark_used(STREAM_CACHE_DIR, entry)  # most recently watched
-        self.player_layout.removeWidget(self._player)
-        self._player.deleteLater()
-        self._player = None
+        player, self._player = self._player, None
+        self.player_layout.removeWidget(player)
+        player.hide()  # its overlays and shortcuts too, before it's deleted
+        player.deleteLater()
         self._prune_stream_cache()
         self.nav_buttons[PLAYER_PAGE].hide()
         if self.stacked.currentIndex() == PLAYER_PAGE:
@@ -1508,9 +1527,14 @@ class MainWindow(QMainWindow):
     # ── Shutdown ──────────────────────────────────────────────────────────────
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        if self._closed:
+            event.accept()
+            return
         if not self._stop_current_player():  # the user chose to keep streaming
             event.ignore()
             return
+        self._closed = True
+        self._warm_timer.stop()  # no more maintain() on a closed warmer
         if self._stream_server:
             self._stream_server.shutdown()
         self.warmer.close()
