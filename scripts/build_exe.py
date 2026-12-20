@@ -20,6 +20,9 @@ ICON_SOURCE = ASSETS / "anime_girl.png"  # used to regenerate icon.ico if missin
 ICON_SIZES = [(s, s) for s in (256, 128, 96, 64, 48, 32, 24, 16)]
 
 VLC_DIR = ROOT / "vendor" / "vlc"  # from scripts/fetch_vlc.py
+# The Go torrent engine that streams ("Watch"), built in the torrent-engine repo
+ENGINE_DIR = ROOT / "vendor" / "torrentengine"
+ENGINE_EXE = ENGINE_DIR / "torrentengine.exe"
 DIST = ROOT / "dist"
 BUILD = ROOT / "build"
 
@@ -77,6 +80,14 @@ def build() -> None:
     ]
     if icon:
         args.append(f"--icon={icon}")
+    if ENGINE_EXE.is_file():
+        # Unpacked to <_MEIPASS>/torrentengine/, where go_engine looks first
+        args.append(f"--add-binary={ENGINE_EXE}{os.pathsep}torrentengine")
+    else:
+        print(
+            "vendor/torrentengine/torrentengine.exe not found: the exe streams "
+            "with libtorrent instead of the Go engine."
+        )
 
     print(f"Building {name}...")
     PyInstaller.__main__.run(args)

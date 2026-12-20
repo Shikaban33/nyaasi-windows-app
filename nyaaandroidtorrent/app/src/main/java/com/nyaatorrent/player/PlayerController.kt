@@ -131,7 +131,7 @@ class PlayerController(
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY && !durationSent && player.duration > 0) {
                     durationSent = true
-                    source.setDuration(player.duration)
+                    sendDuration(player.duration)
                 }
                 if (playbackState == Player.STATE_ENDED) onEnded()
             }
@@ -163,6 +163,20 @@ class PlayerController(
         })
         scope.launch { start(startEpisodePath) }
         scope.launch { saveProgressPeriodically() }
+    }
+
+    /**
+     * Tell the source the playing episode's duration (its read-ahead follows
+     * the bitrate). An engine call: off the main thread, and only while that
+     * episode still plays (the session ignores it once closed).
+     */
+    private fun sendDuration(durationMs: Long) {
+        val video = _state.value.current ?: return
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                if (!released && _state.value.current == video) runCatching { source.setDuration(durationMs) }
+            }
+        }
     }
 
     private suspend fun start(startEpisodePath: String?) {
@@ -278,6 +292,10 @@ class PlayerController(
             while (isActive) {
                 delay(STATUS_POLL_MS)
                 val full = tick++ % 2 == 0 && !inBackground
+                // For the stall watchdog: VLC reads through the library's own server,
+                // so only the player can tell that it waits for data
+                val waiting = player.playbackState == Player.STATE_BUFFERING && player.playWhenReady
+                (source as? TorrentSource)?.stream?.setPlayerWaiting(waiting)
                 val (status, problem) = withContext(Dispatchers.IO) {
                     (if (full) source.bufferStatus() else null) to streamHealth()
                 }
@@ -299,9 +317,9 @@ class PlayerController(
     }
 
     /**
-     * The stream's stall watchdog (StreamSession.checkHealth, which rate-limits
-     * itself): what's wrong, "" when fine. Off the main thread (it asks
-     * libtorrent). Never fails: the status loop must go on.
+     * The stream's stall watchdog (StreamingSession.checkHealth, which
+     * rate-limits itself): what's wrong, "" when fine. Off the main thread (it
+     * asks the engine). Never fails: the status loop must go on.
      */
     private fun streamHealth(): String {
         val stream = (source as? TorrentSource)?.stream ?: return ""
@@ -420,9 +438,9 @@ class PlayerController(
 
     /**
      * Stop playing; torrent data is kept for the stream cache when it is on.
-     * Returns the job closing the torrent: a new stream of the same torrent must
-     * wait for it (see AppViewModel.watchMagnet), or it gets this torrent from
-     * TorrentEngine.add() right before this job removes it from libtorrent.
+     * Returns the job closing the torrent: a new stream of the same torrent
+     * waits for it (see AppViewModel.watchMagnet), so a download being watched
+     * is never handed over half-closed.
      */
     fun release(): Job? {
         if (released) return null
@@ -432,8 +450,10 @@ class PlayerController(
         player.release()
         val limit = settings.current.cacheGb * (1L shl 30)
         val keep = limit > 0
-        val entry = (source as? TorrentSource)?.stream?.cacheEntry()
-        val inStreamCache = (source as? TorrentSource)?.stream?.saveDir == streamDir
+        val stream = (source as? TorrentSource)?.stream
+        // A stored name (no engine call): fine on the main thread
+        val entry = stream?.cacheEntry()
+        val inStreamCache = stream?.inStreamCache == true
         scope.cancel()
         // No exception handler on these: anything thrown would end the app, so catch it
         val closing = CoroutineScope(Dispatchers.IO).launch {
@@ -444,7 +464,7 @@ class PlayerController(
                 closing.join()
                 runCatching {
                     if (keep && entry != null) StreamCache.markUsed(streamDir, entry)
-                    delay(1000) // let libtorrent finish removing the torrent
+                    delay(1000) // let the engine finish closing the torrent
                     // Never the stream a newly opened player is using
                     StreamCache.prune(streamDir, limit, keep = activeStreams())
                 }

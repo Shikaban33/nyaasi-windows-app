@@ -6,7 +6,9 @@ import com.nyaatorrent.data.Library
 import com.nyaatorrent.data.SettingsStore
 import com.nyaatorrent.torrent.TorrentWarmer
 import com.nyaatorrent.torrent.DownloadManager
+import com.nyaatorrent.torrent.GoStreamEngine
 import com.nyaatorrent.torrent.StreamCache
+import com.nyaatorrent.torrent.StreamSession
 import com.nyaatorrent.torrent.TorrentEngine
 import java.io.File
 import java.io.PrintWriter
@@ -14,18 +16,50 @@ import java.io.StringWriter
 import java.util.Date
 import kotlin.concurrent.thread
 
-/** Everything that lives as long as the app: one torrent session, the stores. */
+/** Everything that lives as long as the app: the torrent engines, the stores. */
 class AppContainer(app: Application) {
     val settings = SettingsStore(app)
     val library = Library(app)
+    /** libtorrent: downloads, and watching a download while it downloads. */
     val engine = TorrentEngine(app)
     val downloads = DownloadManager(app, engine, settings)
+
+    /** The torrent-engine library's saved state: .torrent files (`meta/`) and DHT nodes. */
+    val streamStateDir = File(app.filesDir, "torrent-state")
+
+    /** Streams (the player, warm-ups) through the torrent-engine library, into the stream cache folder. */
+    val streams = GoStreamEngine(
+        cacheDir = engine.streamDir,
+        stateDir = streamStateDir,
+        readAheadSeconds = { settings.current.readAheadSeconds },
+    )
+
     /** Gets torrents ready while you look at them, so Watch starts at once. */
     val warmer = TorrentWarmer(
-        engine,
+        streams,
+        metaDir = File(engine.streamDir, StreamSession.METADATA_DIR),
         prebufferBytes = { settings.current.bufferMb * (1L shl 20) },
+        readAheadSeconds = { settings.current.readAheadSeconds },
         enabled = { settings.current.prewarmTorrents },
+        isDownload = { downloads.handleFor(it) != null },
     )
+
+    /**
+     * Trim the library's saved .torrent files: those of torrents still in the
+     * stream cache stay; the rest within [maxBytes] (0: none of them). Blocking.
+     */
+    fun trimStreamMetadata(maxBytes: Long = StreamCache.METADATA_MAX_BYTES) {
+        StreamCache.trimMetadata(
+            File(streamStateDir, STREAM_META_DIR),
+            maxBytes = maxBytes,
+            keepKeys = StreamCache.cachedKeys(engine.streamDir),
+        )
+    }
+
+    private companion object {
+        /** The library keeps saved .torrent files in `stateDir/meta` (torrent-engine README). */
+        const val STREAM_META_DIR = "meta"
+    }
 }
 
 class NyaaApp : Application() {
@@ -43,6 +77,15 @@ class NyaaApp : Application() {
                 container.engine.streamDir,
                 container.settings.current.cacheGb * (1L shl 30),
             )
+            container.trimStreamMetadata()
+        }
+    }
+
+    /** The app left the screen (or memory is short): save the stream engine's DHT nodes for a warm next start. */
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN && ::container.isInitialized) {
+            thread(name = "torrent-state-save", isDaemon = true) { container.streams.saveState() }
         }
     }
 

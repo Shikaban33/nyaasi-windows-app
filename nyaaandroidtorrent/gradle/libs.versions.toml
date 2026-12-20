@@ -12,6 +12,8 @@ coil = "3.7.0"
 serialization = "1.13.0"
 coroutines = "1.11.0"
 libvlc = "3.7.8"
+# Streaming engine (anacrolix/torrent via gomobile), from GitHub Packages: see settings.gradle.kts
+torrentEngine = "0.1.0"
 junit = "4.13.2"
 
 [libraries]
@@ -34,6 +36,7 @@ libtorrent4j-arm = { group = "org.libtorrent4j", name = "libtorrent4j-android-ar
 libtorrent4j-x86 = { group = "org.libtorrent4j", name = "libtorrent4j-android-x86", version.ref = "libtorrent4j" }
 libtorrent4j-x64 = { group = "org.libtorrent4j", name = "libtorrent4j-android-x86_64", version.ref = "libtorrent4j" }
 libvlc = { group = "org.videolan.android", name = "libvlc-all", version.ref = "libvlc" }
+torrent-engine = { group = "io.github.shikaban33", name = "torrent-engine", version.ref = "torrentEngine" }
 okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhttp" }
 coil-compose = { group = "io.coil-kt.coil3", name = "coil-compose", version.ref = "coil" }
 coil-network = { group = "io.coil-kt.coil3", name = "coil-network-okhttp", version.ref = "coil" }

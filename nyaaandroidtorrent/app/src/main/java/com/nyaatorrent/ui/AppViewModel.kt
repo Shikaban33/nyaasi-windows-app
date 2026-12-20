@@ -19,6 +19,7 @@ import com.nyaatorrent.torrent.DownloadItem
 import com.nyaatorrent.torrent.EpisodeList
 import com.nyaatorrent.torrent.StreamCache
 import com.nyaatorrent.torrent.StreamSession
+import com.nyaatorrent.torrent.StreamingSession
 import com.nyaatorrent.torrent.VideoFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -234,8 +235,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun download(result: SearchResult) {
         viewModelScope.launch {
-            // A warm torrent sits in the stream folder: drop it first
-            withContext(Dispatchers.IO) { container.warmer.discard(result.key, result.magnet) }
+            // A warm torrent of it is no use any more (Watch will play the download)
+            withContext(Dispatchers.IO) { container.warmer.discard(result.key) }
             container.downloads.add(result.magnet, result.name)
         }
     }
@@ -268,6 +269,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 StreamCache.prune(container.engine.streamDir, 0, keep = activeCacheEntries())
+                // The engine's saved .torrent files of what is no longer cached
+                container.trimStreamMetadata(maxBytes = 0)
             }
             refreshCacheUsage()
         }
@@ -285,8 +288,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun activeCacheEntries(): Set<String> {
         val stream = (_player.value?.let { currentSource as? TorrentSource })?.stream
-        // Its folder (or file) and libtorrent's ".<hash>.parts" file next to it
-        return listOfNotNull(stream?.cacheEntry(), stream?.partFileName()).toSet() + container.warmer.cacheEntries()
+        // The library's "<infohash>.go" folder (or, for libtorrent, the torrent's folder and ".parts" file)
+        return stream?.cacheEntries().orEmpty() + container.warmer.cacheEntries()
     }
 
     // ── Player ───────────────────────────────────────────────────────────────
@@ -360,7 +363,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             var isDownload = false
             val source = runCatching {
                 // Not cancellable: a stream set up but dropped half-way would keep
-                // its torrent in libtorrent with nobody to close it
+                // its torrent in the engine with nobody to close it
                 withContext(Dispatchers.IO + NonCancellable) {
                     val s = settings.value
                     val key = com.nyaatorrent.data.torrentKey(magnet)
@@ -369,23 +372,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     container.downloads.setWatched(key, true)
                     val existing = container.downloads.handleFor(key)
                     if (existing == null) container.downloads.setWatched(key, false)
-                    // A warm torrent is taken over by the stream (engine.add returns it)
+                    // A warm torrent is taken over by the stream (the engine joins the two sessions)
                     container.warmer.take(key)
-                    if (s.prewarmTorrents && existing == null && result != null && container.engine.find(magnet) == null) {
-                        // Start with the file list from Nyaa's .torrent instead of
-                        // waiting for peers to send it (a few seconds at most)
-                        runCatching {
-                            EpisodeList.fetchTorrent(result, File(container.engine.streamDir, StreamSession.METADATA_DIR), quick = true)
+                    val prebufferBytes = s.bufferMb * (1L shl 20)
+                    val stream: StreamingSession = if (existing != null) {
+                        // A download: watched through libtorrent, on the download's own torrent
+                        StreamSession(
+                            engine = container.engine,
+                            magnet = magnet,
+                            saveDir = container.downloads.downloadDir,
+                            prebufferBytes = prebufferBytes,
+                            readAheadSeconds = s.readAheadSeconds,
+                            existing = existing,
+                        )
+                    } else {
+                        if (s.prewarmTorrents && result != null) {
+                            // Start with the file list from Nyaa's .torrent instead of
+                            // waiting for peers to send it (a few seconds at most)
+                            runCatching {
+                                EpisodeList.fetchTorrent(result, File(container.engine.streamDir, StreamSession.METADATA_DIR), quick = true)
+                            }
                         }
+                        // Everything else streams through the torrent-engine library
+                        container.streams.open(magnet, prebufferBytes, s.readAheadSeconds)
                     }
-                    val stream = StreamSession(
-                        engine = container.engine,
-                        magnet = magnet,
-                        saveDir = if (existing != null) container.downloads.downloadDir else container.engine.streamDir,
-                        prebufferBytes = s.bufferMb * (1L shl 20),
-                        readAheadSeconds = s.readAheadSeconds,
-                        existing = existing,
-                    )
                     isDownload = existing != null
                     TorrentSource(stream, guessTitle(title))
                 }
@@ -398,8 +408,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (generation != startGeneration) {
                 // Closed (or another Watch) while it was setting up: don't open it
                 if (watchedDownload != startKey) container.downloads.setWatched(startKey, false)
-                container.warmer.release(startKey)
                 val keep = settings.value.cacheGb > 0
+                // Cache off: a warm session it took over deletes the data too (see TorrentWarmer.release)
+                container.warmer.release(startKey, deleteData = !keep)
                 withContext(Dispatchers.IO + NonCancellable) { runCatching { source.close(keepFiles = keep) } }
                 return@launch
             }
@@ -436,8 +447,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun closeCurrentPlayer() {
-        // The torrent may be warmed again (once libtorrent removed it)
-        (currentSource as? TorrentSource)?.let { container.warmer.release(it.key) }
+        // The torrent may be warmed again (once libtorrent removed it). Cache off: the
+        // player deletes the data (PlayerController.release), and so does a warm
+        // session it took over, else the torrent's last session would keep it
+        (currentSource as? TorrentSource)?.let {
+            container.warmer.release(it.key, deleteData = settings.value.cacheGb <= 0)
+        }
         _player.value?.release()?.let { closing = it }
         _player.value = null
         currentSource = null

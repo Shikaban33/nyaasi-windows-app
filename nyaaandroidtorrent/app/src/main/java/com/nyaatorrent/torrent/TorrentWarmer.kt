@@ -9,62 +9,67 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import org.libtorrent4j.Priority
-import org.libtorrent4j.TorrentHandle
-import org.libtorrent4j.TorrentInfo
 import java.io.File
 
 /**
  * Gets torrents ready to play before Watch is pressed.
  *
- * When a result's details or episodes are opened, its torrent is added in the
- * background: the file list comes from Nyaa's .torrent, peers get connected and
- * the first few MB of the episode you'd watch (plus its end, where players read
- * the index) are fetched at the lowest priority. Watch then takes over that
- * torrent ([TorrentEngine.add] returns it) and starts almost at once.
+ * When a result's details or episodes are opened, its torrent is opened in
+ * the streaming engine ([GoStreamEngine]) in the background: the file list
+ * comes from Nyaa's .torrent, peers get connected and, once the file list is
+ * known, the start and end of the episode you'd watch are preloaded below
+ * everything a player wants ([StreamingSession.prefetch]). Watch then opens
+ * its own session on the same torrent (the engine joins them, so the peers
+ * and the data stay); the warm session is closed a little later
+ * ([TAKE_GRACE_MS]), keeping its data.
  *
  * At most a few torrents are kept warm, each for a few minutes. Their data
- * stays in the stream cache folder and is trimmed with it.
+ * stays in the stream cache folder and is trimmed with it (never while warm:
+ * see [cacheEntries]).
  *
- * Torrents leave the pool and are removed from libtorrent inside the same
- * lock that [take] uses, so a stream can never get a torrent from
- * [TorrentEngine.add] that the warmer removes a moment later.
+ * A torrent that is a download is never warmed: Watch plays the download.
  */
 class TorrentWarmer(
-    private val engine: TorrentEngine,
+    private val streams: GoStreamEngine,
+    /** Where EpisodeList saves .torrent files (the stream cache's `.meta`), which the engine opens from. */
+    private val metaDir: File,
     private val prebufferBytes: () -> Long,
+    private val readAheadSeconds: () -> Int,
     private val enabled: () -> Boolean,
+    /** Whether [key]'s torrent is a download (DownloadManager.handleFor). */
+    private val isDownload: (String) -> Boolean,
 ) {
-    private class Warm(val handle: TorrentHandle, var touched: Long, val episodeHint: String?, var primed: Boolean = false) {
-        /** File priorities [prime] set, and the piece priorities to set once they took effect. */
-        var files: Array<Priority>? = null
-        var pieces: Array<Priority>? = null
+    private class Warm(val session: GoStreamSession, var touched: Long, val episodeHint: String?) {
+        @Volatile var primed = false
+        /**
+         * The stream that took this torrent over closed with its data deleted
+         * (stream cache off): this session closes the same way. The library
+         * deletes only when the last session of a torrent closes, so whichever
+         * of the two closes last does it.
+         */
+        @Volatile var deleteData = false
     }
 
-    // An exception here (libtorrent, the network) must not take the app down:
+    // An exception here (the engine, the network) must not take the app down:
     // uncaught, it would end the process from this background thread
     private val scope = CoroutineScope(
         SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, e -> Log.w(TAG, "Warm-up failed", e) },
     )
     private val pool = HashMap<String, Warm>()
     private val pending = HashSet<String>()
-    /**
-     * Torrents a stream has taken over (until [release]): never warmed again.
-     * A warm-up started in the meantime would otherwise add the torrent first,
-     * the stream would get that same torrent from [TorrentEngine.add], and the
-     * warmer would later remove it (idle or evicted) under the playing stream.
-     */
+    /** Pending warm-ups [discard] dropped (a download is being added): closed instead of pooled. */
+    private val discarded = HashSet<String>()
+    /** Torrents a stream has taken over (until [release]): never warmed again meanwhile. */
     private val streaming = HashSet<String>()
-    /** Handles of warm torrents a stream took over: their files stay out of cache trimming. */
-    private val taken = HashMap<String, TorrentHandle>()
-    private val metaDir get() = File(engine.streamDir, StreamSession.METADATA_DIR)
+    /** Warm sessions a stream took over, until [TAKE_GRACE_MS] closes them: their data stays out of trimming. */
+    private val taken = HashMap<String, Warm>()
 
     init {
-        // Prime torrents whose file list just arrived; drop idle ones
+        // Preload torrents whose file list just arrived; drop idle ones
         scope.launch {
             while (isActive) {
                 delay(MAINTAIN_MS)
-                runCatching { maintain() }
+                runCatching { maintain() }.onFailure { Log.w(TAG, "Warm-up upkeep failed", it) }
             }
         }
     }
@@ -83,26 +88,37 @@ class TorrentWarmer(
         }
         scope.launch {
             try {
-                if (engine.find(result.magnet) != null) return@launch // downloading or streaming
-                val info = runCatching { EpisodeList.fetchTorrent(result, metaDir) }.getOrNull()
-                    ?.takeIf { it.infoHash().toHex().equals(key, ignoreCase = true) }
-                // engine.add() waits (sleeps) while an earlier copy of this torrent is
-                // still being removed. Wait here, outside the lock: the main thread
-                // takes it too (warm(), release()) and would freeze meanwhile
-                engine.awaitRemoved(result.magnet)
-                synchronized(this@TorrentWarmer) {
-                    if (key in streaming) return@launch
-                    // Never reuse a torrent that's already there (a stream or a download)
-                    val handle = runCatching {
-                        engine.add(result.magnet, engine.streamDir, info, dontDownload = true, reuse = false)
-                    }.getOrNull() ?: return@launch
-                    val warm = Warm(handle, now(), episodeHint)
-                    pool[key] = warm
-                    prime(warm)
-                    evictOverLimit().forEach { engine.remove(it.handle, deleteFiles = false) }
+                if (isDownload(key)) return@launch // Watch plays the download
+                // The .torrent, saved where the engine looks for it: no metadata fetch from peers
+                runCatching { EpisodeList.fetchTorrent(result, metaDir) }
+                val session = streams.open(result.magnet, prebufferBytes(), readAheadSeconds())
+                val warm = Warm(session, now(), episodeHint)
+                // Again: a download may have started while the torrent opened. Before the
+                // lock: it asks the download manager
+                val download = isDownload(key)
+                val evicted = synchronized(this@TorrentWarmer) {
+                    val dropped = discarded.remove(key)
+                    if (download || dropped || key in streaming || key in pool || !enabled()) {
+                        null
+                    } else {
+                        pool[key] = warm
+                        evictOverLimit()
+                    }
                 }
+                if (evicted == null) {
+                    // A stream took it over meanwhile (it opened its own session), a download
+                    // of it started, or warming was turned off
+                    closeKeepingData(session)
+                    return@launch
+                }
+                evicted.forEach { closeKeepingData(it.session) }
+                // Usually the file list isn't known yet: maintain() tries again
+                prime(listOf(warm))
             } finally {
-                synchronized(this@TorrentWarmer) { pending.remove(key) }
+                synchronized(this@TorrentWarmer) {
+                    pending.remove(key)
+                    discarded.remove(key)
+                }
             }
         }
     }
@@ -110,106 +126,78 @@ class TorrentWarmer(
     /** Stop managing [key]'s torrent: a stream is taking it over (see [release]). */
     @Synchronized
     fun take(key: String) {
-        pool.remove(key)?.let { taken[key] = it.handle }
+        pool.remove(key)?.let { warm ->
+            // The stream opens its own session on this torrent: close the warm one
+            // only after that, so the torrent (and its peers) never leaves the engine
+            taken.remove(key)?.let { old -> scope.launch { closeTaken(old) } }
+            taken[key] = warm
+            scope.launch {
+                delay(TAKE_GRACE_MS)
+                synchronized(this@TorrentWarmer) {
+                    if (taken[key] === warm) taken.remove(key)
+                    Unit
+                }
+                closeTaken(warm)
+            }
+        }
         streaming += key
     }
 
-    /** The stream of [key] ended (or failed to start): it may be warmed again. */
-    @Synchronized
-    fun release(key: String) {
-        streaming -= key
-        taken.remove(key)
-    }
-
-    /** Drop [key]'s warm torrent and wait (briefly) until libtorrent removed it. */
-    fun discard(key: String, magnet: String) {
-        synchronized(this) {
-            val warm = pool.remove(key) ?: return
-            engine.remove(warm.handle, deleteFiles = false)
-        }
-        repeat(30) {
-            if (engine.find(magnet) == null) return
-            Thread.sleep(100)
-        }
-    }
-
     /**
-     * Names in the stream folder used by warm torrents and the ones streams took
-     * over (keep them when trimming): the torrent's top-level file or folder and
-     * libtorrent's ".<hash>.parts" file, where pieces of unwanted files are kept.
+     * The stream of [key] ended (or failed to start): it may be warmed again.
+     * [deleteData]: the stream closes deleting its data (stream cache off); the
+     * warm session it took over, if still open, then deletes it too when it
+     * closes (see [Warm.deleteData]). No engine call: any thread.
      */
+    @Synchronized
+    fun release(key: String, deleteData: Boolean = false) {
+        streaming -= key
+        if (deleteData) taken[key]?.deleteData = true
+    }
+
+    /** Drop [key]'s warm torrent (a download of it is being added). Blocking: off the main thread. */
+    fun discard(key: String) {
+        val warm = synchronized(this) {
+            // Still opening: close it when it's open instead of keeping it warm
+            if (key in pending) discarded += key
+            pool.remove(key)
+        } ?: return
+        closeKeepingData(warm.session)
+    }
+
+    /** Names in the stream folder used by warm torrents and the ones streams took over (keep them when trimming). */
     fun cacheEntries(): Set<String> {
-        val handles = synchronized(this) { pool.values.map { it.handle } + taken.values }
-        return handles.flatMap { h ->
-            listOfNotNull(
-                // getName(), not status().name(): libtorrent 2 only fills the
-                // status's name when asked (query_name), so that one is always ""
-                // and cache trimming deleted the warm torrent's files
-                runCatching { h.takeIf { it.isValid }?.getName()?.ifBlank { null } }.getOrNull(),
-                TorrentEngine.partFileName(h),
-            )
-        }.toSet()
+        val sessions = synchronized(this) { (pool.values + taken.values).map { it.session } }
+        return sessions.flatMap { s -> runCatching { s.cacheEntries() }.getOrDefault(emptySet()) }.toSet()
     }
 
     private fun maintain() {
-        synchronized(this) {
+        val closing = ArrayList<Warm>()
+        val unprimed = synchronized(this) {
             val on = enabled()
-            val old = pool.filterValues { !on || now() - it.touched > IDLE_MS }
+            val old = pool.filterValues { !on || now() - it.touched > IDLE_MS || it.session.closed }
             old.keys.forEach { pool.remove(it) }
-            // Removed inside the lock: see the class comment
-            old.values.forEach { engine.remove(it.handle, deleteFiles = false) }
-            pool.values.filter { !it.primed }.forEach { prime(it) }
-            pool.values.forEach { applyPieces(it) }
+            closing += old.values
+            pool.values.filter { !it.primed }
         }
+        // Outside the lock: engine calls
+        closing.forEach { closeKeepingData(it.session) }
+        prime(unprimed)
     }
 
     /**
-     * Ask for the start and end of the episode you'd most likely watch.
-     *
-     * The files those pieces touch get LOW (the rest IGNORE), and then only the
-     * wanted pieces stay wanted (see [applyPieces]). Pieces of an IGNORE file go
-     * to libtorrent's ".parts" file instead, and when Watch raises the episode's
-     * priority, libtorrent copies them out of it: a half-downloaded piece fails
-     * that copy, libtorrent sets an error and pauses the torrent, and the stream
-     * waits with 0 peers forever.
+     * Preload the start and end of the episode you'd most likely watch, once
+     * the engine knows the file list. Outside the lock (engine calls).
      */
-    private fun prime(warm: Warm) {
-        runCatching {
-            if (!warm.handle.status().hasMetadata()) return // magnet only: wait for peers
-            // Not owned (it points into libtorrent's torrent): only used right here,
-            // under the lock, while the torrent can't be removed
-            val info: TorrentInfo = warm.handle.torrentFile() ?: return
-            val videos = StreamSession.videoFilesOf(info)
-            val video = videos.firstOrNull { it.path == warm.episodeHint } ?: videos.firstOrNull()
-            if (video != null) {
-                val wanted = pieceRange(info, video, 0, prebufferBytes()) +
-                    pieceRange(info, video, maxOf(0L, video.size - StreamSession.TAIL_SIZE), StreamSession.TAIL_SIZE)
-                val files = Priority.array(Priority.IGNORE, info.numFiles())
-                StreamSession.filesTouching(info, wanted).forEach { files[it] = Priority.LOW }
-                val pieces = Priority.array(Priority.IGNORE, info.numPieces())
-                wanted.forEach { pieces[it] = Priority.LOW }
-                warm.files = files
-                warm.pieces = pieces
-                warm.handle.prioritizeFiles(files)
-                applyPieces(warm)
-            }
-        }
-        warm.primed = true
-    }
-
-    /**
-     * Set [prime]'s piece priorities. libtorrent resets every piece priority when
-     * new file priorities take effect (after a disk job, a moment later), so this
-     * waits until the torrent reports them (retried by [maintain]).
-     */
-    private fun applyPieces(warm: Warm) {
-        val files = warm.files ?: return
-        val pieces = warm.pieces ?: return
-        runCatching {
-            if (warm.handle.filePriorities().contentEquals(files)) {
-                warm.handle.prioritizePieces(pieces)
-                warm.pieces = null
-            }
+    private fun prime(warms: List<Warm>) {
+        for (warm in warms) {
+            runCatching {
+                if (warm.session.closed || !warm.session.hasMetadata()) return@runCatching
+                val videos = warm.session.videoFiles()
+                val video = videos.firstOrNull { it.path == warm.episodeHint } ?: videos.firstOrNull()
+                if (video != null) warm.session.prefetch(video)
+                warm.primed = true
+            }.onFailure { Log.w(TAG, "Preloading a warm torrent failed", it) }
         }
     }
 
@@ -222,12 +210,15 @@ class TorrentWarmer(
         return evicted
     }
 
-    private fun pieceRange(info: TorrentInfo, video: VideoFile, offset: Long, length: Long): Set<Int> {
-        val end = minOf(offset + length, video.size) - 1
-        if (end < offset) return emptySet()
-        val first = info.mapFile(video.index, offset, 1).piece()
-        val last = info.mapFile(video.index, end, 1).piece()
-        return (first..last).toSet()
+    /** Close a warm session a stream took over: as that stream asked (see [release]). */
+    private fun closeTaken(warm: Warm) {
+        runCatching { warm.session.close(deleteFiles = warm.deleteData) }
+            .onFailure { Log.w(TAG, "Closing a warm torrent failed", it) }
+    }
+
+    /** Close a warm session; its data stays in the stream cache (trimmed with it). */
+    private fun closeKeepingData(session: GoStreamSession) {
+        runCatching { session.close(deleteFiles = false) }.onFailure { Log.w(TAG, "Closing a warm torrent failed", it) }
     }
 
     private fun now() = System.currentTimeMillis()
@@ -237,5 +228,7 @@ class TorrentWarmer(
         const val MAX_WARM = 3
         const val IDLE_MS = 5 * 60_000L
         const val MAINTAIN_MS = 2_000L
+        /** How long a warm session stays open after a stream took its torrent over. */
+        const val TAKE_GRACE_MS = 15_000L
     }
 }

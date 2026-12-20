@@ -4,7 +4,9 @@ Guards: LRU order and `keep`; a torrent's folder and its ".<hash>.parts" file
 go (or stay) together - deleting the .parts file under a running torrent
 makes libtorrent fail with file_too_short and pause it (the 0-peers bug);
 saved metadata (.meta) kept while its torrent is cached, orphans and temp
-files removed only after META_GRACE.
+files removed only after META_GRACE. The Go engine's "<info hash>.go"
+folders: their metadata stays with them (also when kept by a stream), and
+goes with them when they are pruned.
 """
 
 import os
@@ -112,6 +114,34 @@ class PruneCache(unittest.TestCase):
         self.entry("Show", 1000, 10)
         self.assertEqual(prune_cache(self.cache, 0), 0)
         self.assertEqual(list(self.cache.iterdir()), [])
+
+    def go_entry(self, ago):
+        """A Go engine torrent: "<info hash>.go/data" plus its saved .torrent."""
+        info, _ = make_torrent(self.dir / "src", ["a.mkv"])
+        save_metadata(self.cache, info)
+        key = str(info.info_hashes().v1)
+        folder = self.cache / f"{key}.go"
+        folder.mkdir()
+        (folder / "data").write_bytes(os.urandom(100_000))
+        age(folder / "data", ago)
+        age(folder, ago)
+        return folder, self.cache / METADATA_DIR / f"{key}.torrent"
+
+    def test_go_folder_keeps_its_metadata(self):
+        folder, meta = self.go_entry(10)
+        age(meta, cache.META_GRACE + 10)  # old, but its torrent is cached
+        prune_cache(self.cache, 10**9)
+        self.assertTrue(meta.exists() and folder.exists())
+        prune_cache(self.cache, 0, keep={folder.name})  # a stream plays it
+        self.assertTrue(meta.exists() and folder.exists())
+
+    def test_go_folder_and_metadata_go_together(self):
+        folder, meta = self.go_entry(500)
+        self.entry("other", 100_000, 5)
+        prune_cache(self.cache, 150_000)
+        self.assertFalse(folder.exists())
+        self.assertFalse(meta.exists())  # at once, not after META_GRACE
+        self.assertTrue((self.cache / "other").exists())
 
     def test_part_file_name(self):
         info, _ = make_torrent(self.dir / "src", ["a.mkv"])

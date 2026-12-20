@@ -45,27 +45,33 @@ data class BufferStatus(
  *
  * A port of the desktop app's streaming engine, stall recovery included
  * ([checkHealth]).
+ *
+ * The app uses it to watch a download in progress (on the download's own
+ * torrent, `existing`). New streams go through the torrent-engine library
+ * instead ([GoStreamSession]).
  */
 class StreamSession(
     private val engine: TorrentEngine,
-    val magnet: String,
+    override val magnet: String,
     val saveDir: File,
     prebufferBytes: Long,
     private val readAheadSeconds: Int,
     /** Use a torrent that is already downloading (never deleted on close). */
     existing: TorrentHandle? = null,
-) {
-    val key = torrentKey(magnet)
+) : StreamingSession {
+    override val key = torrentKey(magnet)
     private val metaFile = File(saveDir, "$METADATA_DIR/$key.torrent")
     /** False for a download being watched: its priorities, pauses and data are not ours. */
     private val ownsTorrent = existing == null
+    /** A download being watched keeps its data in the download folder. */
+    override val inStreamCache: Boolean get() = ownsTorrent
     val handle: TorrentHandle = existing
         // Also takes over a warm torrent (see TorrentWarmer): add() returns it
         ?: engine.add(magnet, saveDir, TorrentEngine.loadMetadata(metaFile), dontDownload = true)
 
-    @Volatile var file: VideoFile? = null
+    @Volatile override var file: VideoFile? = null
         private set
-    @Volatile var closed = false
+    @Volatile override var closed = false
         private set
 
     private val prebuffer = maxOf(MB, prebufferBytes)
@@ -113,13 +119,13 @@ class StreamSession(
 
     // ── Metadata and file selection ──────────────────────────────────────────
 
-    fun hasMetadata(): Boolean = runCatching { handle.status().hasMetadata() }.getOrDefault(false)
+    override fun hasMetadata(): Boolean = runCatching { handle.status().hasMetadata() }.getOrDefault(false)
 
     // getName(): libtorrent 2 only fills status().name() when asked (query_name)
-    fun name(): String = runCatching { handle.getName() }.getOrNull()?.ifBlank { null } ?: "Unknown"
+    override fun name(): String = runCatching { handle.getName() }.getOrNull()?.ifBlank { null } ?: "Unknown"
 
     /** Video files sorted by path. Requires metadata. */
-    fun videoFiles(): List<VideoFile> =
+    override fun videoFiles(): List<VideoFile> =
         // No priority changes here: the torrent was added with nothing wanted,
         // or is a warm one fetching the episode's start. Unwanting every file
         // made libtorrent call it finished and drop its seeds right before
@@ -131,7 +137,7 @@ class StreamSession(
      * [startFraction] (0-1) is roughly where playback will start (resuming):
      * that part is downloaded before playback too.
      */
-    fun select(video: VideoFile, startFraction: Float = 0f) {
+    override fun select(video: VideoFile, startFraction: Float) {
         handle.clearPieceDeadlines() // drop the previous file's urgent pieces
         lastReadEnd = 0
         prioritizedPiece = -1
@@ -289,7 +295,7 @@ class StreamSession(
      * to download. Returns the count (never past the end of the current
      * piece) or -1 at the end of the file.
      */
-    fun read(position: Long, buffer: ByteArray, offset: Int, length: Int): Int {
+    override fun read(position: Long, buffer: ByteArray, offset: Int, length: Int): Int {
         if (closed) throw StreamClosedException()
         val video = file ?: throw IOException("No file selected")
         var count = minOf(length.toLong(), video.size - position).toInt()
@@ -416,7 +422,7 @@ class StreamSession(
      * keeps coming first. Switching to it then starts at once.
      * Cheap to call repeatedly: it only re-sends deadlines a seek dropped.
      */
-    fun prefetch(video: VideoFile) {
+    override fun prefetch(video: VideoFile) {
         val current = file ?: return
         if (closed || video.index == current.index) return
         if (prefetched == video.index && prefetchSent) return
@@ -438,7 +444,7 @@ class StreamSession(
     }
 
     /** Turn the read-ahead time into bytes using the episode's bitrate. */
-    fun setDuration(durationMs: Long) {
+    override fun setDuration(durationMs: Long) {
         val video = file ?: return
         if (durationMs <= 0) return
         val bytesPerSecond = video.size / (durationMs / 1000.0)
@@ -451,7 +457,7 @@ class StreamSession(
      * Counts partly downloaded pieces too: pieces can be 16 MB.
      * Also runs [checkHealth]: [BufferStatus.problem] is its result.
      */
-    fun bufferStatus(): BufferStatus {
+    override fun bufferStatus(): BufferStatus {
         if (!closed) applyPiecePlan()
         val problem = checkHealth()
         val st = runCatching { handle.status() }.getOrNull() ?: return BufferStatus()
@@ -501,7 +507,7 @@ class StreamSession(
      * stream is stuck (also kept in [problem]), "" when it's fine.
      * A download being watched is only reported on, never touched.
      */
-    fun checkHealth(): String {
+    override fun checkHealth(): String {
         if (closed || file == null) return problem
         // Here too: in the background only this runs (bufferStatus() is skipped),
         // and a plan left waiting keeps whole neighbour files downloading
@@ -716,16 +722,22 @@ class StreamSession(
      * Before an episode is chosen it's the torrent's name (the same thing), so
      * cache trimming never deletes the data of a stream that is still starting.
      */
-    fun cacheEntry(): String? = file?.path?.replace('\\', '/')?.substringBefore('/')
+    override fun cacheEntry(): String? = file?.path?.replace('\\', '/')?.substringBefore('/')
         ?: runCatching { handle.getName() }.getOrNull()?.ifBlank { null }
 
     /** This torrent's ".parts" file in the save folder (cache trimming must keep it too). */
     fun partFileName(): String = TorrentEngine.partFileName(handle) ?: ".$key.parts"
 
+    // Its folder (or file) and libtorrent's ".<hash>.parts" file next to it
+    override fun cacheEntries(): Set<String> = setOfNotNull(cacheEntry(), partFileName())
+
+    /** No URL of its own: the player serves it through LocalStreamServer. */
+    override fun streamUrl(video: VideoFile): String? = null
+
     // ── Shutdown ─────────────────────────────────────────────────────────────
 
     /** Stop streaming and (unless kept for the stream cache) delete the data. */
-    fun close(deleteFiles: Boolean) {
+    override fun close(deleteFiles: Boolean) {
         if (closed) return
         closed = true
         synchronized(fileLock) { closeFile() }

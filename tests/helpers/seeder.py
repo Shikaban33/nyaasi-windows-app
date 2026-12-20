@@ -158,3 +158,53 @@ def wait_until(cond, timeout: float, interval: float = 0.05) -> bool:
             return True
         time.sleep(interval)
     return bool(cond())
+
+
+class LocalTracker:
+    """An HTTP tracker on 127.0.0.1 that answers every announce with `peers`
+    ((host, port) pairs, e.g. a LocalSeeder's). For clients that don't use the
+    magnet's x.pe peers, and to test the Go engine's tracker path: add `tr=<url>`
+    to the magnet (see magnet_for)."""
+
+    def __init__(self, peers: list[tuple[str, int]]) -> None:
+        import socket
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        compact = b"".join(socket.inet_aton(h) + p.to_bytes(2, "big") for h, p in peers)
+        self.announces = 0
+        tracker = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                tracker.announces += 1
+                body = lt.bencode({"interval": 5, "min interval": 1, "peers": compact})
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server.daemon_threads = True
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self._server.server_address[1]}/announce"
+
+    def magnet_for(self, seeder: LocalSeeder) -> str:
+        """The seeder's magnet with this tracker added."""
+        from urllib.parse import quote
+
+        return f"{seeder.magnet}&tr={quote(self.url, safe='')}"
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+    def __enter__(self) -> LocalTracker:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()

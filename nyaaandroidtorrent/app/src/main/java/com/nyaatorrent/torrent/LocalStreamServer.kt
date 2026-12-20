@@ -19,14 +19,17 @@ import kotlin.concurrent.thread
 
 /**
  * A tiny HTTP server on 127.0.0.1 that serves the selected episode of a
- * [StreamSession] to VLC (which needs a URL, unlike ExoPlayer that reads the
+ * [StreamingSession] to VLC (which needs a URL, unlike ExoPlayer that reads the
  * torrent directly). Supports Range requests, so VLC can seek; reads wait
- * for the pieces to download (see [StreamSession.read]).
+ * for the pieces to download (see [StreamingSession.read]).
+ *
+ * Only for sessions without a URL of their own ([StreamingSession.streamUrl]
+ * null): a download being watched. The library's streams have their own server.
  *
  * Only this device can connect, and every URL carries a random token, so
  * other apps on the phone can't read the stream by guessing the port.
  */
-class LocalStreamServer(private val stream: StreamSession) : Closeable {
+class LocalStreamServer(private val stream: StreamingSession) : Closeable {
     private val socket = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
     private val token = ByteArray(16).also { SecureRandom().nextBytes(it) }
         .joinToString("") { "%02x".format(it) }

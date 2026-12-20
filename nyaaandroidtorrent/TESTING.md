@@ -30,6 +30,8 @@ doesn't compile or run them (JUnit is a `testImplementation` dependency only).
 | `torrent/StreamSessionPlanTest` | `planPriorities`: the boundary-neighbour / ".parts" rule (a priority-0 file never shares a wanted piece), the preloaded episode and its neighbours, files wanted before staying LOW, pad/empty files, the probe piece; a 3000-layout randomized check |
 | `torrent/TorrentLayout` (helper) | Test model of a v1 torrent's file <-> piece mapping (offsets, sizes, piece length) that feeds `planPriorities` |
 | `torrent/EpisodeOrderTest` | `sortEpisodes` (path order, case-insensitive; no natural sort), `VideoFile.name`, `EpisodeList.torrentUrl` |
+| `torrent/GoStreamEngineTest` | The adapter onto the torrent-engine library (GoStreamEngine.kt): `goVideoFiles` (videos only, no empty files, episode order), `goPrebufferBytes`, `goReadAheadBytes` (bitrate-based, floor and cap), `goEngineReadAheadBytes` (VLC's read-ahead), `goResumeRange` (resume point backs off half the prebuffer), `goBufferStatus` (ready when the start preload is here, no preload, or the file is cached), `GoStallWatch` (stall messages, reannounce rate, nothing wanted is not a stall) |
+| `torrent/StreamCacheTest` | `goCacheEntryKey` (the library's `<infohash>.go` folders), `metadataToDelete` (the library's saved .torrent files: age, size, keys of cached torrents kept) |
 | `torrent/DownloadManagerLogicTest` | `decideSlot` (download limit, QUEUED, streamed downloads), `downloadStateOf`, downloads.json `encodeSavedDownloads` / `decodeSavedDownloads` |
 | `data/ModelsTest` | `episodeLabel`, `isVideoName`, `torrentKey`, `buildMagnet`, `Categories`, `formatBytes`, `formatTime`, `WatchProgress.isFinished` |
 | `data/SettingsTest` | `parseSettings` (defaults, maxDownloads 1..10, values no longer offered, track languages, search history), `writeSettings` round trip, `addToSearchHistory`, option lists |
@@ -38,15 +40,17 @@ doesn't compile or run them (JUnit is a `testImplementation` dependency only).
 | `player/TrackPreferenceTest` | `trackMatchesLanguage`, `isPartialSubtitle` (the "Signs & Songs"/forced rule) |
 
 Not covered (needs native code or Android): libtorrent sessions, reading
-pieces, the HTTP server's sockets, ExoPlayer/VLC, Compose UI, SharedPreferences
+pieces, the torrent-engine library's sessions and streams (`GoStreamSession`,
+its native `libgojni.so`), the HTTP servers' sockets, ExoPlayer/VLC, Compose UI, SharedPreferences
 themselves, `NyaaClient.parse` (android.util.Xml), AniList's synopsis cleanup
 (android.text.Html).
 
 ## Adding tests
 
-- **Only pure Kotlin can run here.** libtorrent4j and libVLC can't load their
-  native libraries on the JVM: don't create `TorrentInfo`, `TorrentHandle`,
-  `Priority` arrays, etc. Android framework calls (`Log`, `Uri.parse`,
+- **Only pure Kotlin can run here.** libtorrent4j, libVLC and the
+  torrent-engine library can't load their native libraries on the JVM: don't
+  create `TorrentInfo`, `TorrentHandle`, `Priority` arrays, a library
+  `TorrentEngine`/`TorrentSession`, etc. Android framework calls (`Log`, `Uri.parse`,
   `Html`, `Xml`, `SharedPreferences`) throw "Method ... not mocked".
 - **Logic buried in such a class:** move it into a small `internal` top-level
   function in the same file, taking plain values (numbers, strings, lambdas,

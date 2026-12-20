@@ -89,11 +89,12 @@ from nyaatorrent.streaming.cache import (
 )
 from nyaatorrent.streaming.engine import StreamSession
 from nyaatorrent.streaming.episodes import info_hash, torrent_url
+from nyaatorrent.streaming.go_engine import EngineProcess, GoStreamSession, engine_exe
 from nyaatorrent.streaming.local import LocalSource, has_videos
 from nyaatorrent.streaming.player import STREAM_CACHE_DIR, PlayerView
 from nyaatorrent.streaming.server import StreamServer
 from nyaatorrent.streaming.vlc_backend import vlc_available
-from nyaatorrent.streaming.warmup import TorrentWarmer
+from nyaatorrent.streaming.warmup import GoWarmer, TorrentWarmer
 
 ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
 
@@ -170,12 +171,21 @@ class MainWindow(QMainWindow):
         self.torrent_service = TorrentService(active_downloads=concurrent)
         self.tasks = TaskManager(self.torrent_service)
         self.tasks.set_max_concurrent_downloads(concurrent)
+        # Streams ("Watch") run on the Go torrent engine, a sidecar process
+        # started on first use; libtorrent streams when it isn't there.
+        # Downloads stay on libtorrent either way.
+        self.engine: EngineProcess | None = (
+            EngineProcess(STREAM_CACHE_DIR) if engine_exe() is not None else None
+        )
         # Gets a torrent ready while you look at it, so Watch starts at once
-        self.warmer = TorrentWarmer(
-            self.torrent_service.session,
-            STREAM_CACHE_DIR,
-            prebuffer=lambda: buffer_bytes(self.settings["buffer_size"]),
-            enabled=lambda: bool(self.settings.get("prewarm_torrents", True)),
+        prebuffer = lambda: buffer_bytes(self.settings["buffer_size"])  # noqa: E731
+        enabled = lambda: bool(self.settings.get("prewarm_torrents", True))  # noqa: E731
+        self.warmer: GoWarmer | TorrentWarmer = (
+            GoWarmer(self.engine, STREAM_CACHE_DIR, prebuffer, enabled)
+            if self.engine is not None
+            else TorrentWarmer(
+                self.torrent_service.session, STREAM_CACHE_DIR, prebuffer, enabled
+            )
         )
         self._warm_timer = QTimer(self)
         self._warm_timer.setInterval(2000)
@@ -718,8 +728,8 @@ class MainWindow(QMainWindow):
         keep = self.warmer.cache_entries()
         if self._player is not None:
             if entry := self._player.cache_entry():
-                keep.add(entry)
-            handle = getattr(self._player.stream, "handle", None)  # not local files
+                keep.add(entry)  # (a Go stream's "<info hash>.go" folder too)
+            handle = getattr(self._player.stream, "handle", None)  # libtorrent only
             if handle is not None and not self._player.stream.closed:
                 try:  # its pieces shared with other files
                     keep.add(part_file_name(handle))
@@ -1122,6 +1132,23 @@ class MainWindow(QMainWindow):
             return
         fast = bool(self.settings.get("prewarm_torrents", True))
         borrowed = self.torrent_service.borrow(result.magnet)
+        if borrowed is None and self.engine is not None:
+            # The Go engine: opens in the background, so this never blocks
+            try:
+                stream = GoStreamSession(
+                    self.engine,
+                    result.magnet,
+                    STREAM_CACHE_DIR,
+                    prebuffer=buffer_bytes(self.settings["buffer_size"]),
+                    read_ahead_seconds=read_ahead_seconds(self.settings["read_ahead"]),
+                    torrent_url=torrent_url(result) if fast else None,
+                    warm=self.warmer.take(result.magnet),
+                )
+            except RuntimeError as exc:
+                QMessageBox.warning(self, "Can't stream", f"Couldn't start:\n{exc}")
+                return
+            self._open_player(stream, result.name, result.magnet, episode)
+            return
         if borrowed is not None:
             # Downloading it: watch the download as it comes in
             torrent_id, handle, folder = borrowed
@@ -1181,7 +1208,7 @@ class MainWindow(QMainWindow):
 
     def _open_player(
         self,
-        stream: StreamSession | LocalSource,
+        stream: StreamSession | GoStreamSession | LocalSource,
         title: str,
         key: str,
         start_episode: str | None = None,
@@ -1196,7 +1223,7 @@ class MainWindow(QMainWindow):
             on_progress=partial(self.library.save_progress, key, title),
             settings=self.settings,
             # Streams stay in the cache on Stop when a cache size is set
-            keep_files=isinstance(stream, StreamSession)
+            keep_files=isinstance(stream, (StreamSession, GoStreamSession))
             and cache_limit_bytes(self.settings["cache_size"]) > 0,
             start_episode=start_episode,
         )
@@ -1538,6 +1565,8 @@ class MainWindow(QMainWindow):
         if self._stream_server:
             self._stream_server.shutdown()
         self.warmer.close()
+        if self.engine is not None:
+            self.engine.shutdown()  # (after the warmer closed its handles)
         self.home_page.shutdown()
         self.tasks.shutdown()
         self.settings.update(

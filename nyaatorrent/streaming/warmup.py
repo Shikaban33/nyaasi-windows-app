@@ -1,5 +1,8 @@
 """Get torrents ready to play before Watch is pressed.
 
+GoWarmer does it on the Go torrent engine (go_engine), which streams;
+TorrentWarmer on libtorrent, for when the engine isn't there.
+
 When a result's details or episode list are opened, its torrent is added in
 the background: the file list comes from Nyaa's .torrent, peers get connected,
 and the first few MB of the episode you'd watch (plus its end, where players
@@ -24,13 +27,28 @@ import libtorrent as lt
 from nyaatorrent.streaming.cache import part_file_name
 from nyaatorrent.streaming.engine import (
     TAIL_SIZE,
+    VideoFile,
     note_removed,
     piece_range,
     stream_params,
     video_files_of,
     wait_until_removed,
 )
-from nyaatorrent.streaming.episodes import fetch_torrent, info_hash, save_metadata
+from nyaatorrent.streaming.episodes import (
+    fetch_torrent,
+    info_hash,
+    order_episodes,
+    save_metadata,
+)
+from nyaatorrent.streaming.go_engine import (
+    EngineError,
+    EngineProcess,
+    WarmHandle,
+    cache_entry_name,
+    fetch_torrent_bytes,
+    open_torrent,
+    videos_of,
+)
 
 MAX_WARM = 3  # torrents kept ready at once (the least recently opened is dropped)
 IDLE_SECONDS = 5 * 60  # dropped when not watched within this time
@@ -348,3 +366,264 @@ def _magnet_name(magnet: str) -> set[str]:
 def _entries_of(info: lt.torrent_info) -> set[str]:
     """Cache entries a torrent uses: its folder (or file) and its part file."""
     return {info.name(), f".{info.info_hashes().get_best()}.parts"}
+
+
+def pick_video(videos: list[VideoFile], hint: str | None) -> VideoFile | None:
+    """The episode you'd most likely watch: `hint` (a path or a file name),
+    else the first one, where the player starts."""
+    if not videos:
+        return None
+    return next(
+        (v for v in videos if hint and PurePath(v.path) == PurePath(hint)), None
+    ) or next((v for v in videos if PurePath(v.path).name == hint), videos[0])
+
+
+# ── On the Go engine ──────────────────────────────────────────────────────────
+
+
+@dataclass
+class _GoWarm:
+    magnet: str
+    touched: float
+    episode_hint: str | None
+    start_fraction: float
+    handle: int
+    generation: int  # the engine's, when opened (a restart drops handles)
+    preload: int | None = None  # background preload of the likely episode
+    priming: bool = False
+
+
+class GoWarmer:
+    """TorrentWarmer's job on the Go engine: torrents are opened there (with
+    Nyaa's .torrent), and the start and end of the episode you'd watch get a
+    background preload. take() hands the open handle to GoStreamSession.
+    Same limits: MAX_WARM torrents, each dropped after IDLE_SECONDS.
+
+    Thread-safe. warm(), take() and discard() are called from the GUI thread
+    (they never wait for the engine), maintain() regularly (a timer)."""
+
+    def __init__(
+        self,
+        engine: EngineProcess,
+        save_dir: Path,
+        prebuffer: Callable[[], int],
+        enabled: Callable[[], bool],
+    ) -> None:
+        self._engine = engine
+        self._save_dir = Path(save_dir)
+        self._prebuffer = prebuffer
+        self._enabled = enabled
+        self._pool: dict[str, _GoWarm] = {}
+        self._pending: set[str] = set()  # being opened
+        self._taken: set[str] = set()  # taken or discarded while being opened
+        # Dropped, their handle's close still to come (on the executor): the
+        # engine has their data open until then, so the cache keeps it
+        self._closing: dict[str, int] = {}  # key -> closes on their way
+        self._lock = threading.Lock()
+        self._closed = False
+        self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="warmup")
+
+    def warm(
+        self,
+        magnet: str,
+        url: str | None,
+        episode_hint: str | None = None,
+        start_fraction: float = 0.0,
+    ) -> None:
+        """Start getting `magnet` ready (no-op when off or already warm)."""
+        key = info_hash(magnet)
+        if not key or not self._enabled():
+            return
+        with self._lock:
+            if self._closed or key in self._pending:
+                return
+            warm = self._pool.get(key)
+            if warm is not None and warm.generation == self._engine.generation:
+                warm.touched = time.monotonic()
+                return
+            self._pool.pop(key, None)  # (the engine restarted: it's gone)
+            self._pending.add(key)
+        self._executor.submit(self._add, key, magnet, url, episode_hint, start_fraction)
+
+    def take(self, magnet: str) -> WarmHandle | None:
+        """Hand over `magnet`'s warm handle (to stream it), if there is one."""
+        key = info_hash(magnet)
+        with self._lock:
+            warm = self._pool.pop(key, None)
+            if key in self._pending:
+                self._taken.add(key)
+            if warm is None or warm.generation != self._engine.generation:
+                return None
+            preload = warm.preload if (warm.preload or 0) >= 0 else None
+            return WarmHandle(warm.handle, warm.generation, key, preload)
+
+    def discard(self, magnet: str) -> None:
+        """Drop `magnet`'s warm torrent (e.g. it is about to be downloaded)."""
+        key = info_hash(magnet)
+        with self._lock:
+            warm = self._pool.pop(key, None)
+            if key in self._pending:
+                self._taken.add(key)
+            if warm is not None:
+                self._closing_add(key)
+        if warm is not None:
+            self._executor_close(key, warm)
+
+    def maintain(self) -> None:
+        """Preload torrents whose file list just arrived; drop idle ones (and
+        all of them when turned off)."""
+        now = time.monotonic()
+        drop = []
+        with self._lock:
+            if self._closed:
+                return
+            enabled = self._enabled()
+            for key, warm in list(self._pool.items()):
+                if warm.generation != self._engine.generation:
+                    self._pool.pop(key)  # the engine restarted: it's gone
+                elif not enabled or now - warm.touched > IDLE_SECONDS:
+                    drop.append((key, self._pool.pop(key)))
+                    self._closing_add(key)
+                elif warm.preload is None and not warm.priming:
+                    warm.priming = True
+                    self._executor.submit(self._prime, key, warm)
+        for key, warm in drop:
+            self._executor_close(key, warm)
+
+    def cache_entries(self) -> set[str]:
+        """Top-level names in the stream cache folder in use by warm torrents
+        (and ones being opened, or dropped but not closed on the engine yet):
+        the cache trimming must leave them alone."""
+        with self._lock:
+            keys = set(self._pool) | self._pending | set(self._closing)
+        return {cache_entry_name(key) for key in keys}
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            pool = list(self._pool.items())
+            self._pool.clear()
+            for key, _ in pool:
+                self._closing_add(key)
+        self._executor.shutdown(wait=False, cancel_futures=True)
+        for key, warm in pool:
+            self._close(key, warm)
+
+    # ── Internals ─────────────────────────────────────────────────────────────
+
+    def _add(
+        self, key: str, magnet: str, url: str | None, hint: str | None, fraction: float
+    ) -> None:
+        """Open `key` (marked pending by warm()) on the engine."""
+        drop: list[tuple[str, _GoWarm]] = []
+        warm = None
+        try:
+            torrent = fetch_torrent_bytes(url, magnet, self._save_dir, key)
+            with self._lock:
+                if self._closed or key in self._taken:
+                    return
+            try:
+                answer = open_torrent(self._engine, magnet, torrent)
+                generation = self._engine.generation
+                handle = int(answer["handle"])
+            except (EngineError, KeyError, TypeError, ValueError):
+                return  # a stream opens it itself
+            warm = _GoWarm(magnet, time.monotonic(), hint, fraction, handle, generation)
+            warm.priming = True  # (below)
+            with self._lock:
+                if self._closed or key in self._taken:
+                    # Taken (or dropped) meanwhile: not wanted
+                    drop.append((key, warm))
+                    self._closing_add(key)
+                    return
+                self._pool[key] = warm
+                while len(self._pool) > MAX_WARM:
+                    oldest = min(self._pool, key=lambda k: self._pool[k].touched)
+                    drop.append((oldest, self._pool.pop(oldest)))
+                    self._closing_add(oldest)
+        finally:
+            with self._lock:
+                self._pending.discard(key)
+                self._taken.discard(key)
+            for old_key, old in drop:
+                self._close(old_key, old)
+        self._prime(key, warm)  # (only reached when it was added)
+
+    def _prime(self, key: str, warm: _GoWarm) -> None:
+        """Preload the likely episode's start (or resume point) and end, in
+        the background, once the file list is there."""
+        try:
+            info = self._engine.request("GET", f"/t/{warm.handle}", start=False)
+            if not info.get("has_metadata"):
+                return  # maintain() tries again
+            videos = order_episodes(videos_of(info.get("files", [])))
+            video = pick_video(videos, warm.episode_hint)
+            if video is None:
+                warm.preload = -1  # no video: nothing to fetch
+                return
+            prebuffer = self._prebuffer()
+            fraction = min(max(warm.start_fraction, 0.0), 1.0)
+            start = max(0, int(video.size * fraction) - prebuffer // 2)
+            answer = self._engine.request(
+                "POST",
+                f"/t/{warm.handle}/preload",
+                {
+                    "file": video.index,
+                    "head": prebuffer,
+                    "tail": TAIL_SIZE,
+                    "resume_at": start,
+                    "resume_bytes": prebuffer if start else 0,
+                    "background": True,
+                },
+                start=False,
+            )
+            with self._lock:
+                taken = self._pool.get(key) is not warm
+                warm.preload = int(answer["preload"])
+            if taken:  # taken meanwhile: the stream cancels it, unless it missed it
+                self._cancel(warm.preload)
+        except (EngineError, KeyError, TypeError, ValueError):
+            pass  # maintain() tries again (or the engine is gone)
+        finally:
+            warm.priming = False
+
+    def _closing_add(self, key: str) -> None:
+        """Note a close on its way (the caller holds the lock; _close ends it)."""
+        self._closing[key] = self._closing.get(key, 0) + 1
+
+    def _executor_close(self, key: str, warm: _GoWarm) -> None:
+        """Close off the GUI thread (a request to the engine). `key` was
+        marked closing (_closing_add) by the caller."""
+        try:
+            self._executor.submit(self._close, key, warm)
+        except RuntimeError:  # shut down
+            self._close(key, warm)
+
+    def _cancel(self, preload: int | None) -> None:
+        if preload is None or preload < 0:
+            return
+        try:
+            self._engine.request("POST", f"/p/{preload}/cancel", {}, start=False)
+        except EngineError:
+            pass
+
+    def _close(self, key: str, warm: _GoWarm) -> None:
+        """Close the warm handle. Its data stays in the stream cache folder,
+        trimmed with it (a stream of it keeps its own handle open). `key`
+        leaves cache_entries() only once this is done (marked closing by
+        the caller, see _closing_add)."""
+        try:
+            if warm.generation != self._engine.generation:
+                return  # gone with the engine's restart
+            self._engine.request(
+                "POST", f"/t/{warm.handle}/close", {"delete": False}, start=False
+            )
+        except EngineError:
+            pass
+        finally:
+            with self._lock:
+                left = self._closing.get(key, 0) - 1
+                if left > 0:
+                    self._closing[key] = left
+                else:
+                    self._closing.pop(key, None)

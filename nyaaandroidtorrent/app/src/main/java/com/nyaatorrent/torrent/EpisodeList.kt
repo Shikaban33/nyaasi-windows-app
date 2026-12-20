@@ -28,7 +28,7 @@ object EpisodeList {
 
     /**
      * The result's video files, the same list (and paths) the player gets.
-     * The .torrent is also saved to [metaDir], where [StreamSession] looks for
+     * The .torrent is also saved to [metaDir], where [GoStreamEngine] looks for
      * metadata, so watching an episode starts without fetching it from peers.
      */
     suspend fun load(result: SearchResult, metaDir: File): List<VideoFile> = withContext(Dispatchers.IO) {
@@ -37,7 +37,7 @@ object EpisodeList {
 
     /**
      * The result's torrent from Nyaa (or from [metaDir] if saved before). When
-     * it matches the magnet link it is saved there for [StreamSession].
+     * it matches the magnet link it is saved there for [GoStreamEngine].
      * [quick] gives up after a few seconds (Watch shouldn't wait long: peers
      * can send the file list too). Blocks; throws IOException.
      */

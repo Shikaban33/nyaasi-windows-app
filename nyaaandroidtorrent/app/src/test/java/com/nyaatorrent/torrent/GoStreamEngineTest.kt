@@ -1,0 +1,239 @@
+package com.nyaatorrent.torrent
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * The pure parts of GoStreamEngine.kt, the adapter onto the torrent-engine
+ * library (the library's Go core has its own tests). No native code runs here:
+ * GoStreamSession itself needs libgojni.so.
+ */
+class GoStreamEngineTest {
+    private val mb = 1024L * 1024
+
+    @Test
+    fun onlyVideosAreListedInEpisodeOrder() {
+        val files = listOf(
+            VideoFile(0, "Show/setup.exe", 5 * mb),
+            VideoFile(1, "Show/Show - 02.mkv", 700 * mb),
+            VideoFile(2, "Show/extras.rar", 50 * mb),
+            VideoFile(3, "Show/Show - 01.mkv", 700 * mb),
+            VideoFile(4, "Show/Show - 03.mkv.exe", 700 * mb),
+            VideoFile(5, "Show/empty.mkv", 0),
+            VideoFile(6, "Show/Subs/Show - 01.ass", 1000),
+            VideoFile(7, "Show/NCOP.MP4", 30 * mb),
+        )
+        assertEquals(listOf(7, 3, 1), goVideoFiles(files).map { it.index })
+    }
+
+    @Test
+    fun prebufferIsAtLeastOneMegabyte() {
+        assertEquals(mb, goPrebufferBytes(0))
+        assertEquals(5 * mb, goPrebufferBytes(5 * mb))
+    }
+
+    @Test
+    fun readAheadFollowsTheBitrateOnceTheDurationIsKnown() {
+        // Unknown duration: max(16 MB, 3 x prebuffer), as StreamSession
+        assertEquals(16 * mb, goReadAheadBytes(1000 * mb, 0, 60, 5 * mb))
+        assertEquals(30 * mb, goReadAheadBytes(1000 * mb, 0, 60, 10 * mb))
+        // 3600 MB over 1 h = 1 MB/s; 60 s ahead = 60 MB
+        assertEquals(60 * mb, goReadAheadBytes(3600 * mb, 3_600_000, 60, 5 * mb))
+        // Low bitrate: never under the floor; huge: capped
+        assertEquals(16 * mb, goReadAheadBytes(100 * mb, 3_600_000, 30, 2 * mb))
+        assertEquals(256 * mb, goReadAheadBytes(80_000 * mb, 3_600_000, 300, 5 * mb))
+        // A floor above the cap wins (a 100 MB prebuffer)
+        assertEquals(300 * mb, goReadAheadBytes(80_000 * mb, 3_600_000, 300, 100 * mb))
+    }
+
+    @Test
+    fun engineReadAheadIsTheSettingAtAboutOneMegabytePerSecond() {
+        assertEquals(16 * mb, goEngineReadAheadBytes(0))
+        assertEquals(16 * mb, goEngineReadAheadBytes(5))
+        assertEquals(30 * mb, goEngineReadAheadBytes(30))
+        assertEquals(60 * mb, goEngineReadAheadBytes(60))
+        assertEquals(256 * mb, goEngineReadAheadBytes(300))
+    }
+
+    @Test
+    fun resumeRangeBacksOffHalfThePrebuffer() {
+        assertEquals(0L to 0L, goResumeRange(1000, 0f, 100))
+        assertEquals(0L to 0L, goResumeRange(1000, 1f, 100))
+        assertEquals(0L to 0L, goResumeRange(0, 0.5f, 100))
+        assertEquals(450L to 100L, goResumeRange(1000, 0.5f, 100))
+        // So close to the start that the head covers it
+        assertEquals(0L to 0L, goResumeRange(1000, 0.01f, 100))
+    }
+
+    @Test
+    fun bufferStatusIsReadyWhenTheStartIsHere() {
+        fun status(done: Long, total: Long = 9 * mb, fileDone: Long = 500 * mb, hasPreload: Boolean = true) =
+            goBufferStatus(
+                hasPreload = hasPreload, preloadDone = done, preloadTotal = total,
+                fileSize = 1000 * mb, fileDone = fileDone, peers = 3, seeds = 2, speed = 100, problem = "",
+            )
+        val nothing = status(0, fileDone = 0)
+        assertFalse(nothing.ready)
+        assertEquals(9 * mb, nothing.neededBytes)
+        assertEquals(0f, nothing.downloadedPercent, 0.01f)
+        assertFalse(status(9 * mb - 1).ready)
+        val all = status(9 * mb)
+        assertTrue(all.ready)
+        assertEquals(50f, all.downloadedPercent, 0.01f)
+        assertEquals(3, all.peers)
+        assertEquals(2, all.seeds)
+        assertEquals(100L, all.speedBytes)
+        // Never more done than needed
+        assertEquals(9 * mb, status(20 * mb).doneBytes)
+        // The preload failed: the player starts and its reads fetch the data
+        assertTrue(status(0, total = 0, hasPreload = false).ready)
+        // The whole file is cached: ready at once
+        val cached = status(0, fileDone = 1000 * mb)
+        assertTrue(cached.ready)
+        assertEquals(9 * mb, cached.doneBytes)
+        assertEquals(100f, cached.downloadedPercent, 0.01f)
+    }
+
+    @Test
+    fun stallWatchIsQuietWhileDataFlowsOrNothingIsWanted() {
+        val watch = GoStallWatch()
+        assertEquals(GoHealth("", false), watch.check(0, peers = 3, speed = 100, bytesDone = 0, wantsData = true, complete = false))
+        assertEquals(GoHealth("", false), watch.check(60_000, peers = 3, speed = 100, bytesDone = 0, wantsData = true, complete = false))
+        // Read-ahead full, player paused: no data is fetched, and that is fine
+        assertEquals(GoHealth("", false), watch.check(120_000, peers = 3, speed = 0, bytesDone = 0, wantsData = false, complete = false))
+        // The whole file is here: nothing to stall on, even without peers
+        assertEquals(GoHealth("", false), watch.check(300_000, peers = 0, speed = 0, bytesDone = 0, wantsData = true, complete = true))
+    }
+
+    @Test
+    fun stallWatchLooksForPeersAfterTheGraceAndNotTooOften() {
+        val watch = GoStallWatch(graceMs = 15_000, reannounceEveryMs = 30_000)
+        assertEquals(GoHealth("no peers yet", false), watch.check(0, 0, 0, 0, wantsData = true, complete = false))
+        assertEquals(GoHealth("no peers yet", false), watch.check(14_999, 0, 0, 0, wantsData = true, complete = false))
+        assertEquals(GoHealth("no peers, looking for more", true), watch.check(15_000, 0, 0, 0, wantsData = true, complete = false))
+        assertEquals(GoHealth("no peers, looking for more", false), watch.check(30_000, 0, 0, 0, wantsData = true, complete = false))
+        assertEquals(GoHealth("no peers, looking for more", true), watch.check(45_000, 0, 0, 0, wantsData = true, complete = false))
+        // Without peers it says so even when nothing is wanted right now (as StreamSession)
+        assertEquals(GoHealth("no peers, looking for more", false), watch.check(46_000, 0, 0, 0, wantsData = false, complete = false))
+    }
+
+    @Test
+    fun stallWatchNoticesPeersThatSendNothing() {
+        val watch = GoStallWatch(graceMs = 15_000, reannounceEveryMs = 30_000)
+        assertEquals(GoHealth("", false), watch.check(0, peers = 2, speed = 0, bytesDone = 100, wantsData = true, complete = false))
+        assertEquals(
+            GoHealth("peers send no data, looking for more", true),
+            watch.check(15_000, peers = 2, speed = 0, bytesDone = 100, wantsData = true, complete = false),
+        )
+        // Verified bytes moving counts as data (the speed is measured between calls)
+        assertEquals(GoHealth("", false), watch.check(16_000, peers = 2, speed = 0, bytesDone = 200, wantsData = true, complete = false))
+        // ...and the grace starts again
+        assertEquals(GoHealth("", false), watch.check(30_000, peers = 2, speed = 0, bytesDone = 200, wantsData = true, complete = false))
+    }
+
+    @Test
+    fun resumeRangeStaysInsideTheFile() {
+        // Resuming at the very end: the offset is a byte of the file
+        val (at, bytes) = goResumeRange(1000, 0.9999f, 100)
+        assertTrue(at in 1..999)
+        assertEquals(100L, bytes)
+        // A prebuffer bigger than the file: the head covers everything
+        assertEquals(0L to 0L, goResumeRange(1000, 0.5f, 5000))
+        // Not a fraction: no resume point
+        assertEquals(0L to 0L, goResumeRange(1000, -0.5f, 100))
+        assertEquals(0L to 0L, goResumeRange(1000, 1.5f, 100))
+        assertEquals(0L to 0L, goResumeRange(1000, Float.NaN, 100))
+    }
+
+    @Test
+    fun bufferStatusWithOddNumbersNeverBlocksOrOverflows() {
+        fun status(done: Long, total: Long, fileSize: Long, fileDone: Long) = goBufferStatus(
+            hasPreload = true, preloadDone = done, preloadTotal = total,
+            fileSize = fileSize, fileDone = fileDone, peers = 0, seeds = 0, speed = 0, problem = "stuck",
+        )
+        // A preload that reports no size (its numbers couldn't be read): don't wait for it forever
+        val unknown = status(0, 0, 1000 * mb, 0)
+        assertTrue(unknown.ready)
+        assertEquals(0L, unknown.neededBytes)
+        assertEquals(0L, unknown.doneBytes)
+        // Negative numbers count as nothing
+        val negative = status(-5, -9, 1000 * mb, -1)
+        assertEquals(0L, negative.neededBytes)
+        assertEquals(0L, negative.doneBytes)
+        assertEquals(0f, negative.downloadedPercent, 0.01f)
+        // An unknown file size: no percentage, and "complete" can't be told
+        val noSize = status(mb, 9 * mb, 0, 0)
+        assertFalse(noSize.ready)
+        assertEquals(0f, noSize.downloadedPercent, 0.01f)
+        // More done than the file's size: 100 %
+        assertEquals(100f, status(0, 9 * mb, 1000 * mb, 2000 * mb).downloadedPercent, 0.01f)
+        assertEquals("stuck", unknown.problem)
+    }
+
+    @Test
+    fun stallWatchKeepsItsReannounceRateAcrossFiles() {
+        // Switching episodes on a dead torrent must not ask the trackers more often
+        val watch = GoStallWatch(graceMs = 15_000, reannounceEveryMs = 30_000)
+        watch.check(0, 0, 0, 0, wantsData = true, complete = false)
+        assertTrue(watch.check(15_000, 0, 0, 0, wantsData = true, complete = false).reannounce)
+        watch.reset()
+        watch.check(16_000, 0, 0, 0, wantsData = true, complete = false)
+        // Past the new file's grace, but only 16 s after the last reannounce
+        assertEquals(GoHealth("no peers, looking for more", false), watch.check(31_000, 0, 0, 0, wantsData = true, complete = false))
+        assertEquals(GoHealth("no peers, looking for more", true), watch.check(45_000, 0, 0, 0, wantsData = true, complete = false))
+    }
+
+    @Test
+    fun wantsDataFromABlockedReadThePendingStartOrTheWaitingPlayer() {
+        fun wants(now: Long = 10_000, since: Long = 0, start: Boolean = false, player: Boolean = false) =
+            goWantsData(now, readSince = since, readWaitMs = 1_000, startPending = start, playerWaiting = player)
+        // Nothing waits: read-ahead full, player paused or playing from its buffer
+        assertFalse(wants())
+        // ExoPlayer: a read blocked for a second or more
+        assertFalse(wants(since = 9_500))
+        assertTrue(wants(since = 9_000))
+        // The start (head, tail, resume point) still coming
+        assertTrue(wants(start = true))
+        // VLC reads through the library's HTTP server, never through read():
+        // the player buffering is the only sign that it waits
+        assertTrue(wants(player = true))
+    }
+
+    @Test
+    fun stallWatchNoticesPeersThatSendNothingToVlc() {
+        // VLC: no read() ever blocks, so the player's buffering is what wants data
+        val watch = GoStallWatch(graceMs = 15_000, reannounceEveryMs = 30_000)
+        fun check(now: Long, bytesDone: Long, waiting: Boolean) = watch.check(
+            now, peers = 2, speed = 0, bytesDone = bytesDone, complete = false,
+            wantsData = goWantsData(now, readSince = 0, readWaitMs = 1_000, startPending = false, playerWaiting = waiting),
+        )
+        assertEquals(GoHealth("", false), check(0, 100, waiting = true))
+        assertEquals(GoHealth("peers send no data, looking for more", true), check(15_000, 100, waiting = true))
+        // The torrent's verified bytes growing is data flowing, whatever reads them
+        assertEquals(GoHealth("", false), check(16_000, 200, waiting = true))
+        // Not buffering (paused, or playing from VLC's own buffer): not stalled
+        assertEquals(GoHealth("", false), check(40_000, 200, waiting = false))
+    }
+
+    @Test
+    fun aReadWhoseReaderClosedGoesOnOnlyForTheSameFile() {
+        // select() swapped in a new reader on the same file: read on with it
+        assertEquals(GoReadRetry.RETRY, goAfterReaderClosed(readIndex = 3, selectedIndex = 3, swapped = true))
+        // Another episode was selected: the read was for the old one
+        assertEquals(GoReadRetry.EPISODE_CHANGED, goAfterReaderClosed(readIndex = 3, selectedIndex = 4, swapped = true))
+        // Closed, but nothing new to read from
+        assertEquals(GoReadRetry.FAIL, goAfterReaderClosed(readIndex = 3, selectedIndex = 3, swapped = false))
+        assertEquals(GoReadRetry.FAIL, goAfterReaderClosed(readIndex = 3, selectedIndex = null, swapped = false))
+    }
+
+    @Test
+    fun stallWatchStartsOverForANewFile() {
+        val watch = GoStallWatch(graceMs = 15_000, reannounceEveryMs = 30_000)
+        watch.check(0, 0, 0, 0, wantsData = true, complete = false)
+        assertEquals("no peers, looking for more", watch.check(20_000, 0, 0, 0, wantsData = true, complete = false).problem)
+        watch.reset()
+        assertEquals("no peers yet", watch.check(21_000, 0, 0, 0, wantsData = true, complete = false).problem)
+    }
+}

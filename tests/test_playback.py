@@ -10,7 +10,11 @@ twice and late events after stop; fullscreen toggles, auto-next, rapid
 episode switching and stop while fullscreen/loading; VLC windows moved,
 resized and made fullscreen while playing; a slow torrent-like stream (GUI
 stays responsive, prebuffer gating, no stream calls after close); the real
-MainWindow watching a local batch and closing while playing.
+MainWindow watching a local batch and closing while playing; MainWindow
+streaming from a local seeder on libtorrent and on the Go engine sidecar
+(the real vendor/torrentengine exe, skipped when missing), whose process is
+gone once the window closed; MainWindow falling back to libtorrent when the
+sidecar exe isn't there.
 
 Guards: VLC URL with spaces needing FullyEncoded (VLC refused the MRL), the
 VLC log-callback deadlock (Qt moving VLC's window while a VLC thread waited
@@ -371,7 +375,10 @@ class MainWindowLocal(unittest.TestCase):
 class MainWindowTorrent(unittest.TestCase):
     """MainWindow._watch streaming from a throttled local seeder (Qt engine):
     seek and switch while buffering, Stop while buffering in fullscreen,
-    watch the same torrent again at once, close while playing."""
+    watch the same torrent again at once, close while playing. On libtorrent
+    here (the engine is taken away); see MainWindowGoEngine."""
+
+    go = False
 
     def setUp(self):
         from helpers.seeder import OFFLINE_SETTINGS, LocalSeeder, make_offline
@@ -395,6 +402,18 @@ class MainWindowTorrent(unittest.TestCase):
             name="TShow", source=episode_folder(3), rate=1500 * 1024, piece=64 * 1024
         )
         self.addCleanup(self.seeder.close)
+        self.magnet = self.seeder.magnet
+        if self.go:
+            from helpers.seeder import LocalTracker
+
+            from nyaatorrent.streaming.go_engine import engine_exe
+
+            if engine_exe() is None:
+                self.skipTest("vendor/torrentengine/torrentengine.exe is missing")
+            # Through a tracker as well (the engine also takes the magnet's x.pe)
+            tracker = LocalTracker([("127.0.0.1", self.seeder.port)])
+            self.addCleanup(tracker.close)
+            self.magnet = tracker.magnet_for(self.seeder)
         self.offline = OFFLINE_SETTINGS
         self.enterContext(muted_players())
         self.dialogs = self.enterContext(auto_answer_dialogs())
@@ -403,14 +422,22 @@ class MainWindowTorrent(unittest.TestCase):
     def test_watch_from_local_seeder(self):
         from nyaatorrent.backend.models import SearchResult
         from nyaatorrent.gui.main_window import MainWindow
+        from nyaatorrent.streaming.go_engine import EngineProcess, GoStreamSession
+        from nyaatorrent.streaming.player import STREAM_CACHE_DIR
 
         w = offscreen(MainWindow(), 1100, 700)
         w.torrent_service.session.apply_settings(self.offline)
         w.warmer.take = lambda magnet: None
+        if self.go:
+            # Bound to 127.0.0.1: nothing leaves the machine
+            bind = ["-bind", "127.0.0.1"]
+            w.engine = EngineProcess(STREAM_CACHE_DIR, extra_args=bind)
+        else:
+            w.engine = None
         w.show()
         r = SearchResult(
             name="TShow", category="c", size="50 MiB", seeders=1, leechers=0,
-            date="d", magnet=self.seeder.magnet, download_url="u", url="u",
+            date="d", magnet=self.magnet, download_url="u", url="u",
         )  # fmt: skip
 
         def playing():
@@ -418,6 +445,7 @@ class MainWindowTorrent(unittest.TestCase):
 
         names = sorted(p.name for p in (self.seeder.root / "TShow").iterdir())
         w._watch(r)
+        self.assertEqual(isinstance(w._player.stream, GoStreamSession), self.go)
         pump(1.0)
         w._player._seek_by(10_000)
         w._player.play_episode(f"TShow/{names[1]}")
@@ -435,13 +463,68 @@ class MainWindowTorrent(unittest.TestCase):
         w._watch(r)  # the same torrent again at once
         self.assertLess(time.monotonic() - t, 8, "re-watch blocked the GUI")
         self.assertTrue(wait_for(playing, 60), w._player.status_label.text())
+        sidecar = w.engine._proc if self.go else None
+        if self.go:
+            self.assertIsNone(sidecar.poll(), "the engine isn't running")
         t = time.monotonic()
         w.close()
         self.assertLess(time.monotonic() - t, 10)
+        if self.go:  # the sidecar never outlives the window
+            self.assertIsNotNone(sidecar.poll(), "the engine is still running")
+            self.assertFalse(w.engine.running())
         pump(1)
         w.deleteLater()
         pump(0.3)
         self.assertEqual(self.dialogs, [])
+        self.assertEqual(self.errors, [], "\n".join(self.errors))
+
+
+class MainWindowGoEngine(MainWindowTorrent):
+    """The same on the Go engine sidecar (the real exe)."""
+
+    go = True
+
+
+class MainWindowEngineChoice(unittest.TestCase):
+    """Which engine MainWindow streams with: libtorrent when the sidecar exe
+    isn't there (or is turned off), and nothing is started for it."""
+
+    def setUp(self):
+        from nyaatorrent.gui import settings
+
+        helpers.check_isolated()
+        settings.SETTINGS_FILE.write_text(
+            json.dumps({"lite_mode": True, "video_player": PLAYER_QT})
+        )
+        self.errors = self.enterContext(catch_errors())
+
+    def test_libtorrent_when_the_engine_is_missing(self):
+        from unittest import mock
+
+        from nyaatorrent.gui.main_window import MainWindow
+        from nyaatorrent.streaming import go_engine
+        from nyaatorrent.streaming.warmup import GoWarmer, TorrentWarmer
+
+        with mock.patch.dict(os.environ, {go_engine.ENGINE_CHOICE_ENV: "libtorrent"}):
+            self.assertIsNone(go_engine.engine_exe())
+            w = offscreen(MainWindow(), 1100, 700)
+        self.assertIsNone(w.engine)
+        self.assertIsInstance(w.warmer, TorrentWarmer)
+        w.close()
+        pump(0.3)
+        w.deleteLater()
+        pump(0.3)
+        if go_engine.engine_exe() is not None:
+            # With the exe: the Go engine, not started until something streams
+            w = offscreen(MainWindow(), 1100, 700)
+            self.assertIsNotNone(w.engine)
+            self.assertIsInstance(w.warmer, GoWarmer)
+            self.assertFalse(w.engine.running())
+            w.close()
+            self.assertFalse(w.engine.running())
+            pump(0.3)
+            w.deleteLater()
+            pump(0.3)
         self.assertEqual(self.errors, [], "\n".join(self.errors))
 
 

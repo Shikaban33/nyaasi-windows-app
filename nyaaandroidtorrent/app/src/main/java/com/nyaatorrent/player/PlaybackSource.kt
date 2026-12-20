@@ -9,7 +9,7 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import com.nyaatorrent.data.isVideoName
 import com.nyaatorrent.torrent.BufferStatus
 import com.nyaatorrent.torrent.LocalStreamServer
-import com.nyaatorrent.torrent.StreamSession
+import com.nyaatorrent.torrent.StreamingSession
 import com.nyaatorrent.torrent.TorrentDataSource
 import com.nyaatorrent.torrent.VideoFile
 import kotlinx.coroutines.delay
@@ -34,7 +34,11 @@ sealed interface PlaybackSource {
     fun close(keepFiles: Boolean)
 }
 
-class TorrentSource(val stream: StreamSession, override val title: String) : PlaybackSource {
+/**
+ * A torrent being streamed: through the torrent-engine library
+ * (GoStreamSession), or a download being watched (StreamSession).
+ */
+class TorrentSource(val stream: StreamingSession, override val title: String) : PlaybackSource {
     override val key: String get() = stream.key
 
     override suspend fun awaitReady(onStatus: (BufferStatus) -> Unit) {
@@ -57,9 +61,11 @@ class TorrentSource(val stream: StreamSession, override val title: String) : Pla
 
     private var server: LocalStreamServer? = null
 
+    /** The library's URL (already fully encoded: pass it as it is), or our own server's. */
     @Synchronized
     override fun streamUri(video: VideoFile): Uri =
-        (server ?: LocalStreamServer(stream).also { server = it }).uri(video)
+        stream.streamUrl(video)?.let { Uri.parse(it) }
+            ?: (server ?: LocalStreamServer(stream).also { server = it }).uri(video)
 
     override fun close(keepFiles: Boolean) {
         synchronized(this) { server?.close() }

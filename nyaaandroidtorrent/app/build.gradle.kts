@@ -35,8 +35,8 @@ android {
         }
     }
 
-    // One APK per CPU type keeps each one small (libtorrent is native code),
-    // plus a universal APK that runs everywhere
+    // One APK per CPU type keeps each one small (libtorrent, libVLC and the
+    // torrent-engine's libgojni.so are native code), plus a universal APK that runs everywhere
     splits {
         abi {
             isEnable = true
@@ -92,11 +92,16 @@ dependencies {
     // VLC: plays what Android's decoders can't (10-bit H.264, TrueHD/DTS, styled ASS subtitles)
     implementation(libs.libvlc)
 
+    // Downloads (and watching one while it downloads)
     implementation(libs.libtorrent4j)
     implementation(libs.libtorrent4j.arm64)
     implementation(libs.libtorrent4j.arm)
     implementation(libs.libtorrent4j.x86)
     implementation(libs.libtorrent4j.x64)
+    // Streams: the shared torrent-engine library (anacrolix/torrent, Go via gomobile; minSdk 26).
+    // Brings its own R8 keep rules (go.**, its gobind classes) and the INTERNET permission.
+    // Only one gomobile library may be in the app (go.Seq, libgojni.so)
+    implementation(libs.torrent.engine)
 
     implementation(libs.okhttp)
     implementation(libs.coil.compose)

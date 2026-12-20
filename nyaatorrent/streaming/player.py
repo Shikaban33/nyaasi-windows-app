@@ -55,7 +55,7 @@ from nyaatorrent.gui.settings import (
 from nyaatorrent.gui.styles import set_role
 from nyaatorrent.gui.utils import episode_label, format_time
 from nyaatorrent.gui.widgets import ElidingLabel
-from nyaatorrent.streaming.engine import StreamSession, VideoFile
+from nyaatorrent.streaming.engine import StreamClosedError, StreamSession, VideoFile
 from nyaatorrent.streaming.external import find_external_players, open_in_player
 from nyaatorrent.streaming.overlay import AutoHideBar, OsdLabel, SubtitleOverlay
 from nyaatorrent.streaming.server import StreamServer
@@ -68,6 +68,10 @@ from nyaatorrent.streaming.vlc_backend import (
 
 # Streamed data is temporary: it is deleted when the window closes.
 STREAM_CACHE_DIR = Path(tempfile.gettempdir()) / "NyaaTorrent" / "streams"
+# Who reads a Go engine stream (its ?client=): a newer request ends an older
+# one only from the same client, so our player and an external one don't fight
+PLAYER_CLIENT = "player"
+EXTERNAL_CLIENT = "external"
 METADATA_TIMEOUT = 120  # seconds to wait for torrent info before giving up
 RECONNECT_DELAY_MS = 3000  # wait for more data before reconnecting the player
 MAX_RECONNECTS = 10  # consecutive attempts before showing the error
@@ -645,6 +649,9 @@ class PlayerView(QWidget):
 
     def _wait_for_metadata(self) -> None:
         status = self._stream_status()
+        if error := getattr(self.stream, "open_error", ""):  # (the Go engine)
+            self._fail(f"Couldn't start the stream: {error}")
+            return
         if status is None or not status.has_metadata:
             if time.monotonic() > self._metadata_deadline:
                 self._fail("Couldn't get torrent info: no peers found.")
@@ -717,7 +724,7 @@ class PlayerView(QWidget):
                 self.stream.select(video, fraction)
                 # Statuses collected from now on are about this episode
                 self._poller.generation = self._generation
-        self._url = self._server.register(self.stream)
+        self._url = self._media_url()
         self.title_label.setText(video.name)
         self.next_btn.setVisible(self._next_index() is not None)
         self.pages.setCurrentIndex(PLAYER_PAGE)
@@ -743,6 +750,21 @@ class PlayerView(QWidget):
         if self._poller is not None:
             self._poller.wake()
 
+    def _media_url(self) -> str | None:
+        """Where the player reads the current episode: the Go engine serves
+        its streams itself (stream_url), the rest goes through our server."""
+        stream_url = getattr(self.stream, "stream_url", None)
+        if stream_url is None:
+            return self._server.register(self.stream)
+        try:
+            # Our requests supersede only our own: an external player on the
+            # same file keeps its stream (client="external")
+            return stream_url(client=PLAYER_CLIENT)
+        except (RuntimeError, StreamClosedError):
+            # The engine is restarting (it is never started from here, the
+            # GUI thread), or the stream went away: asked again on load
+            return None
+
     def _check_prebuffer(self, status: _Status | None) -> None:
         if status is not None and status.prebuffer and status.prebuffer[2]:
             self._waiting_for_prebuffer = False
@@ -752,6 +774,17 @@ class PlayerView(QWidget):
 
     def _load_media(self, position: int = 0) -> None:
         self._playback_error = None
+        if hasattr(self.stream, "stream_url"):
+            # The engine's URL changes if it restarted meanwhile, so an old
+            # one is no use: None (restarting) waits and asks again below
+            self._url = self._media_url()
+        if not self._url:
+            self._playback_error = "Waiting for the torrent engine..."
+            generation = self._generation
+            QTimer.singleShot(
+                RECONNECT_DELAY_MS, self, lambda: self._reconnect(position, generation)
+            )
+            return
         self.player.setSource(QUrl())  # force a fresh connection
         self.player.setSource(QUrl(self._url))
         if self._vlc and position:
@@ -868,6 +901,8 @@ class PlayerView(QWidget):
 
     def cache_entry(self) -> str | None:
         """The stream's top-level name in the cache folder (None for downloads)."""
+        if (entry := getattr(self.stream, "cache_entry", None)) is not None:
+            return entry()  # (the Go engine: "<info hash>.go")
         if (
             getattr(self.stream, "is_local", False)
             or getattr(self.stream, "shared", False)  # in the download folder
@@ -1130,11 +1165,19 @@ class PlayerView(QWidget):
             self.controls_bar.show()
 
     def _open_external(self, executable: str) -> None:
-        if not self._url:
+        url = self._url
+        if hasattr(self.stream, "stream_url"):
+            # The Go engine: a URL of its own, so the external player's
+            # requests and ours don't end each other's streams
+            try:
+                url = self.stream.stream_url(client=EXTERNAL_CLIENT)
+            except (RuntimeError, StreamClosedError):
+                url = None  # restarting, or no episode yet
+        if not url:
             return
         self.player.pause()
         try:
-            self._external_process = open_in_player(executable, self._url)
+            self._external_process = open_in_player(executable, url)
         except OSError as exc:
             QMessageBox.warning(self, "Error", f"Couldn't start the player:\n{exc}")
 

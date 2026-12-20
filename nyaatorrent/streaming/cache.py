@@ -106,8 +106,13 @@ def _delete(entry: Path) -> bool:
 META_GRACE = 60 * 60  # seconds
 
 
-def _metadata(cache_dir: Path) -> dict[Path, tuple[str, str]]:
-    """Saved .torrent files -> (torrent name, part file name)."""
+GO_SUFFIX = ".go"  # <info hash>.go: a torrent's data from the Go engine
+
+
+def _metadata(cache_dir: Path) -> dict[Path, tuple[str, ...]]:
+    """Saved .torrent files -> the cache entries of their torrent: its folder
+    name and part file (libtorrent), and its "<info hash>.go" folder (the Go
+    engine, see go_engine)."""
     import libtorrent as lt
 
     found = {}
@@ -121,7 +126,11 @@ def _metadata(cache_dir: Path) -> dict[Path, tuple[str, str]]:
             info = lt.torrent_info(str(path))
         except RuntimeError:
             continue  # corrupt (or being written): stream_params deletes those
-        found[path] = (info.name(), f".{info.info_hashes().get_best()}.parts")
+        found[path] = (
+            info.name(),
+            f".{info.info_hashes().get_best()}.parts",
+            f"{info.info_hashes().v1}{GO_SUFFIX}",
+        )
     return found
 
 
@@ -132,13 +141,16 @@ def prune_cache(cache_dir: Path, limit: int, keep: set[str] = frozenset()) -> in
 
     A torrent's folder and its part file go together (when its metadata is
     saved, which names both), so neither is left behind without the other.
-    Saved metadata of torrents no longer in the cache goes too (after a while,
-    see META_GRACE); temporary files in there as well."""
+    Saved metadata stays as long as any of its torrent's entries (the Go
+    engine's "<info hash>.go" folder too) is cached or kept; a Go folder that
+    is deleted takes its metadata with it. Saved metadata of torrents no
+    longer in the cache goes too (after a while, see META_GRACE); temporary
+    files in there as well."""
     entries = _entries(cache_dir)
     metadata = _metadata(cache_dir)
     by_name = {entry.name: entry for entry in entries}
     groups: dict[Path, list[Path]] = {entry: [entry] for entry in entries}
-    for name, part_name in metadata.values():
+    for name, part_name, _go_name in metadata.values():
         if name in by_name and part_name in by_name and name != part_name:
             folder, part = by_name[name], by_name[part_name]
             if part in groups and folder in groups:
@@ -147,6 +159,7 @@ def prune_cache(cache_dir: Path, limit: int, keep: set[str] = frozenset()) -> in
     sizes = {id(unit): sum(entry_size(entry) for entry in unit) for unit in units}
     used = sum(sizes.values())
     units.sort(key=lambda unit: max(_last_used(entry) for entry in unit))
+    deleted_go: set[str] = set()
     for unit in units:  # oldest first
         if used <= limit:
             break
@@ -154,31 +167,38 @@ def prune_cache(cache_dir: Path, limit: int, keep: set[str] = frozenset()) -> in
             continue
         if all([_delete(entry) for entry in unit]):
             used -= sizes[id(unit)]
+            deleted_go.update(e.name for e in unit if e.name.endswith(GO_SUFFIX))
         else:  # partly deleted: count what's left
             used -= sizes[id(unit)] - sum(entry_size(e) for e in unit if e.exists())
     if limit == 0 and not keep:
         _delete(cache_dir / METADATA_DIR)  # emptied: drop the saved metadata too
         return used
-    _prune_metadata(cache_dir, metadata, keep)
+    _prune_metadata(cache_dir, metadata, keep, deleted_go)
     return used
 
 
 def _prune_metadata(
-    cache_dir: Path, metadata: dict[Path, tuple[str, str]], keep: set[str]
+    cache_dir: Path,
+    metadata: dict[Path, tuple[str, ...]],
+    keep: set[str],
+    deleted_go: set[str] = frozenset(),
 ) -> None:
-    """Delete saved metadata of torrents with nothing left in the cache."""
+    """Delete saved metadata of torrents with nothing left in the cache: at
+    once with the Go folder just deleted (`deleted_go`), else after
+    META_GRACE."""
     meta_dir = cache_dir / METADATA_DIR
     if not meta_dir.is_dir():
         return
     present = {entry.name for entry in _entries(cache_dir)} | set(keep)
     old = time.time() - META_GRACE
     for path in meta_dir.iterdir():
+        names = metadata.get(path)
+        went_with_go = names is not None and deleted_go.intersection(names)
         try:
-            if path.stat().st_mtime > old:
+            if path.stat().st_mtime > old and not went_with_go:
                 continue
         except OSError:
             continue
-        names = metadata.get(path)
         if names is not None and present.intersection(names):
             continue  # its torrent is still cached (or in use)
         _delete(path)  # orphaned, corrupt or a leftover temporary file
