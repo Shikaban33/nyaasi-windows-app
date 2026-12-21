@@ -1,10 +1,23 @@
-# 🚧 WORK IN PROGRESS 🚧
-
-> This project is actively under development. Features, APIs, and the UI may change frequently.
-
 # NyaaTorrent
 
-A lightweight desktop client for finding, streaming and downloading anime torrents from Nyaa.si. Built with **PySide6** and **libtorrent**.
+Find, stream and download anime torrents from Nyaa.si, on **Windows** and **Android** (phones, tablets and TVs). Press ▶ Watch and an episode starts playing after a few MB, while it downloads.
+
+- **Windows**: PySide6, libVLC, and a Go torrent engine ([anacrolix/torrent](https://github.com/anacrolix/torrent)) for streaming; libtorrent for downloads.
+- **Android**: Kotlin and Jetpack Compose, Media3 and libVLC, the same Go torrent engine for streaming; libtorrent4j for downloads. See [nyaaandroidtorrent/README.md](nyaaandroidtorrent/README.md).
+
+## Download
+
+Get the latest version from [Releases](https://github.com/Shikaban33/nyaasi-windows-app/releases/latest):
+
+| File | For |
+|---|---|
+| [`NyaaTorrent.exe`](https://github.com/Shikaban33/nyaasi-windows-app/releases/latest/download/NyaaTorrent.exe) | Windows 10/11 (64-bit) |
+| [`NyaaTorrent-arm64-v8a-release.apk`](https://github.com/Shikaban33/nyaasi-windows-app/releases/latest/download/NyaaTorrent-arm64-v8a-release.apk) | almost every Android phone and TV |
+| `NyaaTorrent-armeabi-v7a-release.apk` | older 32-bit Android devices |
+| `NyaaTorrent-universal-release.apk` | any Android device (bigger) |
+| `NyaaTorrent-x86_64` / `x86-release.apk` | emulators and x86 devices |
+
+The exe and the APKs of a release have the same version number. The APKs are signed with the NyaaTorrent release key. Copies from before v2.1.0 used a different key, so uninstall those once before installing.
 
 <p align="center">
   <img src="docs/images/main_page.png" alt="NyaaTorrent home page" width="800">
@@ -19,10 +32,11 @@ A lightweight desktop client for finding, streaming and downloading anime torren
 - **Search History** — Recent searches are saved locally and accessible via a dropdown.
 
 ### Watch
-- **Watch While Downloading** — Press ▶ Watch on any result to stream it in the built-in player. The video downloads in playback order, so it starts after only a few MB.
+- **Watch While Downloading** — Press ▶ Watch on any result to stream it in the built-in player. The video downloads in playback order, so it starts after only a few MB. Torrents you're likely to watch are warmed up in the background, so playback starts faster.
+- **Plays Nearly Everything** — The built-in player uses libVLC: HEVC/10-bit video, TrueHD/AC3/DTS audio and styled ASS subtitles.
 - **Batch Torrents** — The first episode starts right away; an episode dropdown lets you switch.
 - **Resume Where You Left Off** — The app remembers the last episode and position you watched for each torrent.
-- **Audio & Subtitle Defaults** — Pick your preferred audio and subtitle language once (e.g. Japanese audio, English subtitles); full subtitles are preferred over "Signs & Songs" tracks.
+- **Audio & Subtitle Defaults** — Pick your preferred audio and subtitle language once (e.g. Japanese audio, English subtitles); full subtitles are preferred over "Signs & Songs" tracks. Subtitles use one clear style: white, bold, with a thick black outline.
 - **External Players** — If [VLC](https://www.videolan.org/) or [mpv](https://mpv.io/) is installed, an "Open in VLC/mpv" button gives full styled-subtitle support.
 - **Watch Downloaded Files** — Completed downloads can be played in the same player.
 
@@ -34,7 +48,7 @@ A lightweight desktop client for finding, streaming and downloading anime torren
 
 ### Everything else
 - **Dark & Light Themes** — Switch between Night and Dawn from the sidebar.
-- **Single Executable** — Build a standalone `.exe` with `make build`.
+- **Single Executable** — One `.exe` (with VLC in a `vlc` folder next to it), built with `make build`.
 
 ## Screenshots
 
@@ -106,6 +120,8 @@ make run          # or: uv run nyaatorrent
 | `make run` | Launch the GUI |
 | `make sync` | Update dependencies after pulling new changes |
 | `make build` | Build the standalone executable with PyInstaller |
+| `make version` | Show the version builds get (from git tags) |
+| `make release` | Publish the GitHub release for the current tag (exe + APKs) |
 | `make fix` | Format and lint all code with ruff |
 | `make test` | Run the fast test suite (`make test_slow` adds the integration tests) |
 | `make clean` | Remove build artifacts |
@@ -115,12 +131,35 @@ make run          # or: uv run nyaatorrent
 To create a single `.exe` file (including the icon and bundled resources):
 
 ```bash
+uv run python scripts/fetch_vlc.py   # once: downloads libVLC into vendor/vlc
 make build
 ```
 
 The output will be in `dist/`:
-- `NyaaTorrent_V<version>.exe` — Versioned build (version comes from `pyproject.toml`)
-- `NyaaTorrent.exe` — Stable filename for shortcuts
+- `NyaaTorrent_V<version>.exe` — Versioned build
+- `NyaaTorrent.exe` — Always a copy of the latest build, for shortcuts
+- `vlc/` — libVLC; keep it next to the exe
+
+The streaming engine `vendor/torrentengine/torrentengine.exe` is bundled into the exe. It is built from the `torrent-engine` package in the trixx repo; without it the exe streams with libtorrent.
+
+## Versions and Releases
+
+Both apps take their version from git tags `vX.Y.Z` (see `nyaatorrent/version.py` and `nyaaandroidtorrent/app/build.gradle.kts`), so there's no version number to edit:
+
+- On a tagged commit the version is `X.Y.Z`.
+- N commits later it is `X.Y.Z-dev.N` (a test build).
+- Android's `versionCode` follows from it and always grows (`2.1.0` → 2010000).
+
+To release:
+
+```bash
+git tag v2.2.0                                   # on the commit to release
+make build                                       # dist/NyaaTorrent_V2.2.0.exe
+cd nyaaandroidtorrent && gradlew assembleRelease && cd ..
+make release                                     # pushes the tag, creates the release, uploads the exe and APKs
+```
+
+`make release` refuses to run if the commit isn't tagged, has uncommitted changes, the exe or APKs were built with another version, or an APK isn't signed with the release key (see [nyaaandroidtorrent/README.md](nyaaandroidtorrent/README.md#release-signing)). The exe is uploaded as `NyaaTorrent.exe`, so the download link above always gives the newest one. Release notes are GitHub's list of changes since the previous release.
 
 ## Project Structure
 
@@ -129,6 +168,7 @@ nyaasi-windows-app/
 ├── nyaatorrent/                 # The application package
 │   ├── __main__.py              # `python -m nyaatorrent`
 │   ├── app.py                   # Entry point (creates the Qt app and window)
+│   ├── version.py               # App version from git tags
 │   ├── assets/                  # App icon
 │   ├── streaming/               # "Watch while downloading"
 │   │   ├── go_engine.py         # Streams through the Go torrent engine sidecar
@@ -164,9 +204,11 @@ nyaasi-windows-app/
 │       └── utils.py             # Formatting and parsing helpers
 ├── scripts/
 │   ├── build_exe.py             # PyInstaller build script
+│   ├── publish_release.py       # `make release`: GitHub release with the exe and APKs
 │   └── fetch_vlc.py             # Downloads libVLC into vendor/vlc
 ├── tests/                       # unittest suites (see tests/README.md)
 ├── nyaaandroidtorrent/          # The Android app (Kotlin/Compose)
+├── vendor/                      # libVLC and the torrent engine exe, bundled into the build
 ├── docs/images/                 # Screenshots for README
 ├── Makefile                     # Common development tasks
 ├── pyproject.toml               # Dependencies, metadata and tool config

@@ -45,12 +45,33 @@ The APKs land in `app/build/outputs/apk/release/`:
 
 | File | For |
 |---|---|
-| `app-arm64-v8a-release.apk` | almost every phone and TV from the last ~7 years |
-| `app-armeabi-v7a-release.apk` | older or low-end devices and some cheap TV boxes |
-| `app-universal-release.apk` | any device, but bigger |
+| `NyaaTorrent-arm64-v8a-release.apk` | almost every phone and TV from the last ~7 years |
+| `NyaaTorrent-armeabi-v7a-release.apk` | older or low-end devices and some cheap TV boxes |
+| `NyaaTorrent-x86_64-release.apk`, `NyaaTorrent-x86-release.apk` | emulators and x86 devices |
+| `NyaaTorrent-universal-release.apk` | any device, but bigger |
 
-Release builds are signed with the debug key so they install directly. They're
-fine for your own devices, not for publishing.
+The version comes from git tags `vX.Y.Z`, the same as the Windows exe (see the
+main [README](../README.md#versions-and-releases)). Ready-made APKs are on the
+[Releases](https://github.com/Shikaban33/nyaasi-windows-app/releases/latest) page.
+
+### Release signing
+
+Release APKs are signed with the NyaaTorrent release key, never the debug key.
+The key stays outside the repo: a keystore file plus four lines in
+`~/.gradle/gradle.properties` (your user folder, like the token above):
+
+```properties
+nyaatorrent.release.storeFile=C:/Users/<you>/.android/nyaatorrent-release.p12
+nyaatorrent.release.storePassword=...
+nyaatorrent.release.keyAlias=nyaatorrent
+nyaatorrent.release.keyPassword=...
+```
+
+Without them `assembleRelease` still works, but the APKs come out unsigned
+(`...-release-unsigned.apk`) and won't install. `make release` checks every
+APK's key and refuses debug-signed or unsigned ones. Back up the keystore and
+its password: Android only installs an update signed with the same key, so
+losing it means every user has to uninstall to update.
 
 Each per-CPU APK carries three native engines (libtorrent, libVLC and the
 streaming library's `libgojni.so`, about 14-15 MB per CPU type); the universal

@@ -1,4 +1,4 @@
-.PHONY: help setup run run_ui sync build fix clean test test_slow
+.PHONY: help setup run run_ui sync build version release fix clean test test_slow
 
 help:
 	@echo "Available commands:"
@@ -6,6 +6,8 @@ help:
 	@echo "  make run     - Launch the app"
 	@echo "  make sync    - Update dependencies after pulling new changes"
 	@echo "  make build   - Build the standalone .exe into dist/"
+	@echo "  make version - Show the version builds get (from git tags vX.Y.Z)"
+	@echo "  make release - Publish the GitHub release (exe + APKs) for the current tag"
 	@echo "  make fix     - Format code and sort imports with ruff"
 	@echo "  make test    - Run the fast test suite (NYAATORRENT_SLOW=1 for integration tests)"
 	@echo "  make clean   - Remove build artifacts"
@@ -31,6 +33,12 @@ sync:
 
 build:
 	uv run python scripts/build_exe.py
+
+version:
+	@uv run --no-sync python -c "from nyaatorrent import __version__; print(__version__)"
+
+release:
+	uv run --no-sync python scripts/publish_release.py
 
 test:
 	uv run --no-sync python -m unittest discover -s tests -v

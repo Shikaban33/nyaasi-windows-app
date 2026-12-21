@@ -7,6 +7,30 @@ plugins {
 // APK files are named NyaaTorrent-<cpu>-release.apk
 base.archivesName = "NyaaTorrent"
 
+// Version from git tags vX.Y.Z, the same as the Windows exe (nyaatorrent/version.py):
+// "2.1.0" at a tag, "2.1.0-dev.5" five commits after it, "0.0.0" without tags.
+// versionCode grows with each: 2.1.0 → 2010000, 2.1.0-dev.5 → 2010005, 2.1.1 → 2010100.
+val gitDescribe = providers.exec {
+    commandLine("git", "describe", "--tags", "--long", "--match", "v[0-9]*")
+    isIgnoreExitValue = true
+}.standardOutput.asText.map { it.trim() }.getOrElse("")
+val versionParts = Regex("""^v(\d+)\.(\d+)\.(\d+)-(\d+)-g[0-9a-f]+$""")
+    .find(gitDescribe)?.destructured?.toList()?.map { it.toInt() }
+    ?: listOf(0, 0, 0, 0)
+val (vMajor, vMinor, vPatch, vAhead) = versionParts
+val appVersionName = "$vMajor.$vMinor.$vPatch" + if (vAhead > 0) "-dev.$vAhead" else ""
+val appVersionCode = maxOf(1, vMajor * 1_000_000 + vMinor * 10_000 + vPatch * 100 + minOf(vAhead, 99))
+
+// Release signing key, kept outside the repo: in ~/.gradle/gradle.properties
+//   nyaatorrent.release.storeFile=C:/Users/<you>/.android/nyaatorrent-release.p12
+//   nyaatorrent.release.storePassword=...   nyaatorrent.release.keyAlias=nyaatorrent
+//   nyaatorrent.release.keyPassword=...
+// Without it release APKs come out unsigned (...-release-unsigned.apk), never
+// signed with the debug key.
+val releaseKey = listOf("storeFile", "storePassword", "keyAlias", "keyPassword")
+    .associateWith { providers.gradleProperty("nyaatorrent.release.$it").orNull }
+val hasReleaseKey = releaseKey.values.all { !it.isNullOrBlank() }
+
 android {
     namespace = "com.nyaatorrent"
     // Android 17 QPR2 (API 37.2): Compose 1.13 and Coil 3.7 need at least 37.1
@@ -20,8 +44,19 @@ android {
         applicationId = "com.nyaatorrent"
         minSdk = 26 // Android 8.0: phones from ~2017 on and nearly every Android TV
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
+    }
+
+    signingConfigs {
+        if (hasReleaseKey) {
+            create("release") {
+                storeFile = file(releaseKey.getValue("storeFile")!!)
+                storePassword = releaseKey.getValue("storePassword")
+                keyAlias = releaseKey.getValue("keyAlias")
+                keyPassword = releaseKey.getValue("keyPassword")
+            }
+        }
     }
 
     buildTypes {
@@ -29,9 +64,8 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // Installed by hand as an APK: sign release builds with the debug key
-            // so `assembleRelease` gives an installable file without extra setup
-            signingConfig = signingConfigs.getByName("debug")
+            // The release key (see releaseKey above); unsigned without it
+            signingConfig = if (hasReleaseKey) signingConfigs.getByName("release") else null
         }
     }
 

@@ -1,7 +1,9 @@
 """Build a single-file Windows executable with PyInstaller.
 
 Usage: `make build` (or `uv run python scripts/build_exe.py`).
-The result is written to dist/.
+The result is written to dist/: NyaaTorrent_V<version>.exe, plus a copy named
+NyaaTorrent.exe that is always the latest build. The version comes from git
+tags (see nyaatorrent/version.py): tag vX.Y.Z before building a release.
 """
 
 import os
@@ -10,7 +12,7 @@ from pathlib import Path
 
 import PyInstaller.__main__
 
-from nyaatorrent import __version__
+from nyaatorrent.version import from_git
 
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = ROOT / "nyaatorrent"
@@ -25,6 +27,8 @@ ENGINE_DIR = ROOT / "vendor" / "torrentengine"
 ENGINE_EXE = ENGINE_DIR / "torrentengine.exe"
 DIST = ROOT / "dist"
 BUILD = ROOT / "build"
+# The version baked into the exe, which can't ask git (see version.py)
+BUILD_VERSION = PACKAGE / "_build_version.py"
 
 
 def ensure_icon() -> Path | None:
@@ -49,7 +53,16 @@ def ensure_icon() -> Path | None:
 
 
 def build() -> None:
-    name = f"NyaaTorrent_V{__version__}"
+    version = from_git() or "0.0.0"
+    BUILD_VERSION.write_text(f'VERSION = "{version}"\n', encoding="utf-8")
+    try:
+        _build(version)
+    finally:
+        BUILD_VERSION.unlink(missing_ok=True)  # `make run` asks git again
+
+
+def _build(version: str) -> None:
+    name = f"NyaaTorrent_V{version}"
     icon = ensure_icon()
 
     args = [

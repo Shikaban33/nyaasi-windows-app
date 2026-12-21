@@ -1,6 +1,7 @@
 [project]
 name = "nyaatorrent"
-version = "1.1.2"
+# Builds take their version from git tags (nyaatorrent/version.py), not this
+version = "2.1.0"
 description = "Windows desktop app for searching Nyaa.si and downloading torrents."
 readme = "README.md"
 requires-python = ">=3.12"

@@ -211,3 +211,6 @@ __marimo__/
 
 # VLC for the built-in player (scripts/fetch_vlc.py)
 vendor/
+
+# Written by scripts/build_exe.py while it builds
+nyaatorrent/_build_version.py
