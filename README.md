@@ -120,6 +120,7 @@ make run          # or: uv run nyaatorrent
 | `make run` | Launch the GUI |
 | `make sync` | Update dependencies after pulling new changes |
 | `make build` | Build the standalone executable with PyInstaller |
+| `make build_apk` | Build the Android release APKs |
 | `make version` | Show the version builds get (from git tags) |
 | `make release` | Publish the GitHub release for the current tag (exe + APKs) |
 | `make fix` | Format and lint all code with ruff |
@@ -155,7 +156,7 @@ To release:
 ```bash
 git tag v2.2.0                                   # on the commit to release
 make build                                       # dist/NyaaTorrent_V2.2.0.exe
-cd nyaaandroidtorrent && gradlew assembleRelease && cd ..
+make build_apk                                    # Android APKs, version 2.2.0
 make release                                     # pushes the tag, creates the release, uploads the exe and APKs
 ```
 

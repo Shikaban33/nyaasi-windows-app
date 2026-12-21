@@ -5,7 +5,7 @@ nyaatorrent/version.py).
 Usage: `make release`, after:
     git tag vX.Y.Z            (on the commit to release)
     make build                (dist/NyaaTorrent_VX.Y.Z.exe)
-    cd nyaaandroidtorrent && gradlew assembleRelease
+    make build_apk            (the APKs, signed with the release key)
 
 The exe is uploaded as NyaaTorrent.exe, so
 https://github.com/<repo>/releases/latest/download/NyaaTorrent.exe is always the
@@ -112,11 +112,11 @@ def assets(version: str) -> list[tuple[Path, str]]:
     if built != version:
         sys.exit(
             f"The APKs are version {built or 'unknown'}, not {version}: run "
-            "`gradlew assembleRelease` in nyaaandroidtorrent/ first."
+            "`make build_apk` first."
         )
     apks = sorted(APK_DIR.glob("NyaaTorrent-*-release.apk"))
     if not apks:
-        sys.exit("No signed APKs found: run `gradlew assembleRelease` first.")
+        sys.exit("No signed APKs found: run `make build_apk` first.")
     check_signed(apks)
     return [(exe, "NyaaTorrent.exe")] + [(p, p.name) for p in apks]
 

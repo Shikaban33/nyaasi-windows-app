@@ -1,4 +1,4 @@
-.PHONY: help setup run run_ui sync build version release fix clean test test_slow
+.PHONY: help setup run run_ui sync build build_apk version release fix clean test test_slow
 
 help:
 	@echo "Available commands:"
@@ -6,6 +6,7 @@ help:
 	@echo "  make run     - Launch the app"
 	@echo "  make sync    - Update dependencies after pulling new changes"
 	@echo "  make build   - Build the standalone .exe into dist/"
+	@echo "  make build_apk - Build the Android release APKs (signed with the release key)"
 	@echo "  make version - Show the version builds get (from git tags vX.Y.Z)"
 	@echo "  make release - Publish the GitHub release (exe + APKs) for the current tag"
 	@echo "  make fix     - Format code and sort imports with ruff"
@@ -33,6 +34,10 @@ sync:
 
 build:
 	uv run python scripts/build_exe.py
+
+build_apk:
+	cd nyaaandroidtorrent && ./gradlew assembleRelease
+	@echo "APKs in nyaaandroidtorrent/app/build/outputs/apk/release/"
 
 version:
 	@uv run --no-sync python -c "from nyaatorrent import __version__; print(__version__)"
