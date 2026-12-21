@@ -1,6 +1,6 @@
 [project]
 name = "nyaatorrent"
-# Builds take their version from git tags (nyaatorrent/version.py), not this
+# Builds take their version from git tags (the versioning package), not this
 version = "2.1.0"
 description = "Windows desktop app for searching Nyaa.si and downloading torrents."
 readme = "README.md"
@@ -11,6 +11,8 @@ dependencies = [
     "pydantic>=2.13.4",
     "pyside6>=6.11.1",
     "python-vlc>=3.0.21203",
+    # Versions from git tags (project-packages/versioning)
+    "versioning @ https://github.com/Shikaban33/project-packages/releases/download/versioning-v0.1.1/versioning-0.1.1-py3-none-any.whl",
 ]
 
 [project.scripts]

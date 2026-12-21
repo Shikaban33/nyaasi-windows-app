@@ -1,6 +1,6 @@
 ---
 name: agent-workflow
-description: How work is split between worker agents and the tester agent in NyaaTorrent (Windows and Android apps, and the shared torrent-engine in ../trixx). Read before spawning, briefing or acting as a worker or tester agent.
+description: How work is split between worker agents and the tester agent in NyaaTorrent (Windows and Android apps, and the shared torrent-engine in ../project-packages). Read before spawning, briefing or acting as a worker or tester agent.
 ---
 
 # NyaaTorrent agent workflow: workers build, then one tester tests
@@ -20,7 +20,7 @@ description: How work is split between worker agents and the tester agent in Nya
    Tests run on a moving tree give wrong results.
 3. **Then the lead assigns the testing to a separate tester agent.** The
    tester gets the workers' reports, the files they own and the relevant spec
-   or contract (e.g. `../trixx/torrent-engine/go/cmd/torrentengine-server/PROTOCOL.md`).
+   or contract (e.g. `../project-packages/torrent-engine/go/cmd/torrentengine-server/PROTOCOL.md`).
    It doesn't get the lead's opinion of the code. One tester covers the whole
    round. Split it into a few testers only when the areas don't touch, e.g.
    Windows/Go and Android.
@@ -53,20 +53,42 @@ description: How work is split between worker agents and the tester agent in Nya
   HOME/TEMP, silent playback via `NYAATORRENT_NO_AUDIO=1` (never VLC volume 0
   or mute), and off-screen windows.
 - **Torrent engine: only the Windows side tests it here** (owner's rule,
-  2026-12-21). Windows uses the engine differently from Android: it builds it
-  from source into the sidecar exe. Android uses the published Maven package,
-  which trixx tests.
-  - Windows (the tester's job): `go vet` and `go test -tags "nowebtorrent nosqlite" ./cmd/...`
-    in `../trixx/torrent-engine/go` (the sidecar server). Use the user-local
-    toolchain (`env.sh`) with `CGO_ENABLED=0` and `GOPROXY=off`. Then rebuild
-    with `SKIP_GO_TESTS=1 bash build-desktop.sh`, copy
-    `build/desktop/torrentengine.exe` to `vendor/torrentengine/`, and run the
-    Python suites against the real exe.
-  - The engine core's own tests (`./torrentengine`) stay with trixx.
+  2026-12-21). Windows uses the engine differently from Android: it runs the
+  sidecar exe. Android uses the published Maven package, which project-packages
+  tests.
+  - Windows (the tester's job): run the Python suites against the real exe,
+    `vendor/torrentengine/torrentengine.exe` from `make engine` (the released
+    exe of the pinned version in `scripts/fetch_engine.py`).
+  - Only when testing an unreleased engine change: `go vet` and
+    `go test -tags "nowebtorrent nosqlite" ./cmd/...` in
+    `../project-packages/torrent-engine/go` with the user-local toolchain
+    (`env.sh`, `CGO_ENABLED=0`, `GOPROXY=off`), rebuild with
+    `SKIP_GO_TESTS=1 bash build-desktop.sh`, copy `build/desktop/torrentengine.exe`
+    to `vendor/torrentengine/`, and run `make engine` again afterwards to go
+    back to the released one.
+  - The engine core's own tests (`./torrentengine`) stay with project-packages.
   - Android: test only the app's own logic, not the engine package.
 - **Android (`nyaaandroidtorrent/`):** JVM unit tests (`nyaaandroidtorrent/TESTING.md`).
   This needs Gradle, so only with the user's approval. Never `make build`, and
   never build the Windows exe.
+
+## Packages live in project-packages (owner's rule, 2026-12-22)
+
+- Reusable packages (`torrent-engine`, `release-picker`, any new one) live in
+  the separate repo `c:\USER\Projects\project-packages`
+  (`github.com/Shikaban33/project-packages`), never inside an app repo.
+- To change a package or create a new one, work in that repo; then bump and
+  release its version there (tag `<package>-v<version>`), and update the
+  version the apps use.
+- Apps consume packages as published artifacts, never copies of their code:
+  - torrent-engine: Android from Maven on GitHub Packages
+    (`gradle/libs.versions.toml`, `torrentEngine`); Windows the release's
+    `torrentengine.exe` (`scripts/fetch_engine.py`, `VERSION`). Keep both pins
+    on the same version.
+  - versioning: Windows the release wheel (a dependency in `pyproject.toml`);
+    Android its Gradle file, copied from the release into
+    `nyaaandroidtorrent/gradle/versioning.gradle.kts` (the one file copied on
+    purpose; replace it when updating the version).
 
 ## Limits
 

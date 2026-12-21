@@ -119,7 +119,7 @@ class PosterCard(QFrame):
     def __init__(self, entry: HomeEntry) -> None:
         super().__init__()
         self.entry = entry
-        self.term = search_term(entry.title)
+        self.term = search_term(entry.title, entry.english)
         self.setObjectName("poster")
         self.setFixedWidth(POSTER_W)
         self.setCursor(Qt.CursorShape.PointingHandCursor)

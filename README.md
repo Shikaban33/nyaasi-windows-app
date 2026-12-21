@@ -122,6 +122,7 @@ make run          # or: uv run nyaatorrent
 | `make build` | Build the standalone executable with PyInstaller |
 | `make build_apk` | Build the Android release APKs |
 | `make version` | Show the version builds get (from git tags) |
+| `make engine` | Download the torrent engine into `vendor/torrentengine` (`make build` does it too) |
 | `make release` | Publish the GitHub release for the current tag (exe + APKs) |
 | `make fix` | Format and lint all code with ruff |
 | `make test` | Run the fast test suite (`make test_slow` adds the integration tests) |
@@ -141,11 +142,11 @@ The output will be in `dist/`:
 - `NyaaTorrent.exe` — Always a copy of the latest build, for shortcuts
 - `vlc/` — libVLC; keep it next to the exe
 
-The streaming engine `vendor/torrentengine/torrentengine.exe` is bundled into the exe. It is built from the `torrent-engine` package in the trixx repo; without it the exe streams with libtorrent.
+The streaming engine `vendor/torrentengine/torrentengine.exe` is bundled into the exe. `make engine` (and `make build`, `make setup`) downloads it from the release of the `torrent-engine` package in [project-packages](https://github.com/Shikaban33/project-packages); the version is pinned in `scripts/fetch_engine.py`, and the Android app pins the same one in `nyaaandroidtorrent/gradle/libs.versions.toml`. Without the engine the exe streams with libtorrent.
 
 ## Versions and Releases
 
-Both apps take their version from git tags `vX.Y.Z` (see `nyaatorrent/version.py` and `nyaaandroidtorrent/app/build.gradle.kts`), so there's no version number to edit:
+Both apps take their version from git tags `vX.Y.Z` through the `versioning` package of [project-packages](https://github.com/Shikaban33/project-packages) (a Python dependency, and its Gradle file `nyaaandroidtorrent/gradle/versioning.gradle.kts`), so there's no version number to edit:
 
 - On a tagged commit the version is `X.Y.Z`.
 - N commits later it is `X.Y.Z-dev.N` (a test build).
@@ -160,7 +161,7 @@ make build_apk                                    # Android APKs, version 2.2.0
 make release                                     # pushes the tag, creates the release, uploads the exe and APKs
 ```
 
-`make release` refuses to run if the commit isn't tagged, has uncommitted changes, the exe or APKs were built with another version, or an APK isn't signed with the release key (see [nyaaandroidtorrent/README.md](nyaaandroidtorrent/README.md#release-signing)). The exe is uploaded as `NyaaTorrent.exe`, so the download link above always gives the newest one. Release notes are GitHub's list of changes since the previous release.
+`make release` (the package's `versioning publish`) refuses to run if the commit isn't tagged, has uncommitted changes, the exe or APKs were built with another version, or an APK isn't signed with the release key (see [nyaaandroidtorrent/README.md](nyaaandroidtorrent/README.md#release-signing)). The exe is uploaded as `NyaaTorrent.exe`, so the download link above always gives the newest one. Release notes are GitHub's list of changes since the previous release.
 
 ## Project Structure
 
@@ -169,7 +170,6 @@ nyaasi-windows-app/
 ├── nyaatorrent/                 # The application package
 │   ├── __main__.py              # `python -m nyaatorrent`
 │   ├── app.py                   # Entry point (creates the Qt app and window)
-│   ├── version.py               # App version from git tags
 │   ├── assets/                  # App icon
 │   ├── streaming/               # "Watch while downloading"
 │   │   ├── go_engine.py         # Streams through the Go torrent engine sidecar
@@ -205,7 +205,7 @@ nyaasi-windows-app/
 │       └── utils.py             # Formatting and parsing helpers
 ├── scripts/
 │   ├── build_exe.py             # PyInstaller build script
-│   ├── publish_release.py       # `make release`: GitHub release with the exe and APKs
+│   ├── fetch_engine.py          # Downloads the torrent engine into vendor/torrentengine
 │   └── fetch_vlc.py             # Downloads libVLC into vendor/vlc
 ├── tests/                       # unittest suites (see tests/README.md)
 ├── nyaaandroidtorrent/          # The Android app (Kotlin/Compose)

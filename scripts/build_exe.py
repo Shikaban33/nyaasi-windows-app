@@ -3,7 +3,7 @@
 Usage: `make build` (or `uv run python scripts/build_exe.py`).
 The result is written to dist/: NyaaTorrent_V<version>.exe, plus a copy named
 NyaaTorrent.exe that is always the latest build. The version comes from git
-tags (see nyaatorrent/version.py): tag vX.Y.Z before building a release.
+tags (the versioning package): tag vX.Y.Z before building a release.
 """
 
 import os
@@ -11,8 +11,7 @@ import shutil
 from pathlib import Path
 
 import PyInstaller.__main__
-
-from nyaatorrent.version import from_git
+from versioning import current, write_version_file
 
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = ROOT / "nyaatorrent"
@@ -27,7 +26,7 @@ ENGINE_DIR = ROOT / "vendor" / "torrentengine"
 ENGINE_EXE = ENGINE_DIR / "torrentengine.exe"
 DIST = ROOT / "dist"
 BUILD = ROOT / "build"
-# The version baked into the exe, which can't ask git (see version.py)
+# The version baked into the exe, which can't ask git (see nyaatorrent/__init__.py)
 BUILD_VERSION = PACKAGE / "_build_version.py"
 
 
@@ -53,8 +52,8 @@ def ensure_icon() -> Path | None:
 
 
 def build() -> None:
-    version = from_git() or "0.0.0"
-    BUILD_VERSION.write_text(f'VERSION = "{version}"\n', encoding="utf-8")
+    version = current(ROOT)
+    write_version_file(BUILD_VERSION, version)
     try:
         _build(version)
     finally:

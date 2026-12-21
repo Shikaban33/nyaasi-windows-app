@@ -7,19 +7,13 @@ plugins {
 // APK files are named NyaaTorrent-<cpu>-release.apk
 base.archivesName = "NyaaTorrent"
 
-// Version from git tags vX.Y.Z, the same as the Windows exe (nyaatorrent/version.py):
-// "2.1.0" at a tag, "2.1.0-dev.5" five commits after it, "0.0.0" without tags.
-// versionCode grows with each: 2.1.0 → 2010000, 2.1.0-dev.5 → 2010005, 2.1.1 → 2010100.
-val gitDescribe = providers.exec {
-    commandLine("git", "describe", "--tags", "--long", "--match", "v[0-9]*")
-    isIgnoreExitValue = true
-}.standardOutput.asText.map { it.trim() }.getOrElse("")
-val versionParts = Regex("""^v(\d+)\.(\d+)\.(\d+)-(\d+)-g[0-9a-f]+$""")
-    .find(gitDescribe)?.destructured?.toList()?.map { it.toInt() }
-    ?: listOf(0, 0, 0, 0)
-val (vMajor, vMinor, vPatch, vAhead) = versionParts
-val appVersionName = "$vMajor.$vMinor.$vPatch" + if (vAhead > 0) "-dev.$vAhead" else ""
-val appVersionCode = maxOf(1, vMajor * 1_000_000 + vMinor * 10_000 + vPatch * 100 + minOf(vAhead, 99))
+// Version from git tags vX.Y.Z, the same as the Windows exe: the versioning package of
+// project-packages (gradle/versioning.gradle.kts is its Gradle file, copied from the
+// versioning-v0.1.1 release). "2.2.0" at a tag, "2.2.0-dev.5" after it, "0.0.0" without;
+// versionCode grows with each (2.2.0 -> 2020000).
+apply(from = rootProject.file("gradle/versioning.gradle.kts"))
+val tagVersionName = extra["tagVersionName"] as String
+val tagVersionCode = extra["tagVersionCode"] as Int
 
 // Release signing key, kept outside the repo: in ~/.gradle/gradle.properties
 //   nyaatorrent.release.storeFile=C:/Users/<you>/.android/nyaatorrent-release.p12
@@ -44,8 +38,8 @@ android {
         applicationId = "com.nyaatorrent"
         minSdk = 26 // Android 8.0: phones from ~2017 on and nearly every Android TV
         targetSdk = 37
-        versionCode = appVersionCode
-        versionName = appVersionName
+        versionCode = tagVersionCode
+        versionName = tagVersionName
     }
 
     signingConfigs {

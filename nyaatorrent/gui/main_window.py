@@ -697,8 +697,14 @@ class MainWindow(QMainWindow):
 
     def _navigate_to(self, index: int, auto_search: bool = True) -> None:
         previous = self.stacked.currentIndex()
-        if index == SEARCH_PAGE and previous not in (SEARCH_PAGE, PLAYER_PAGE):
-            self._on_search_page_opened(auto_search)
+        opening_search = index == SEARCH_PAGE and previous not in (
+            SEARCH_PAGE,
+            PLAYER_PAGE,
+        )
+        if opening_search:
+            # Switching pages can move keyboard focus into the search box: that
+            # must not clear it (a Home page poster just put its title there)
+            self._clear_on_edit = False
         if index == HOME_PAGE and self._lite():
             index = SEARCH_PAGE  # no Home page (AniList) in Lite mode
         if index == HOME_PAGE:
@@ -711,6 +717,8 @@ class MainWindow(QMainWindow):
         for i, btn in enumerate(self.nav_buttons):
             btn.setProperty("active", i == index)
         self._refresh_nav_styles()
+        if opening_search:  # after the switch: only the user's focus clears
+            self._on_search_page_opened(auto_search)
 
     def _lite(self) -> bool:
         return bool(self.settings.get("lite_mode", False))

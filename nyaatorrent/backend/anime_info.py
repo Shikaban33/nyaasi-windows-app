@@ -20,14 +20,36 @@ import urllib.error
 import urllib.request
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
+
+from nyaatorrent.backend.titles import (
+    Candidate,
+    best_match,
+    guess_title,
+    search_term,
+    short_search,
+    show_key,
+    split_title,
+)
+
+__all__ = ["guess_title", "search_term", "show_key"]  # re-exported (callers, tests)
 
 ANILIST_URL = "https://graphql.anilist.co"
 MAL_ANIME_URL = "https://myanimelist.net/anime/{id}"
 TIMEOUT = 15  # seconds
 # Cover images are cached on disk so the home page loads instantly next time
 IMAGE_CACHE_DIR = Path(tempfile.gettempdir()) / "NyaaTorrent" / "covers"
+# So are show details and the Home page rows: a restart doesn't ask AniList
+# again (its rate limit is small). One JSON file per show, plus home.json.
+INFO_CACHE_DIR = Path(tempfile.gettempdir()) / "NyaaTorrent" / "anilist"
+INFO_TTL = 7 * 24 * 3600  # seconds; a found show (until its next episode airs)
+NOT_FOUND_TTL = 24 * 3600  # "AniList has no such show" (it may be added)
+HOME_TTL = 3600  # the Home page rows (trending changes)
+MAX_INFO_FILES = 3000  # beyond this the oldest shows are forgotten...
+PRUNE_TO = 2500  # ...down to this many
+PRUNE_EVERY = 100  # writes between two checks of the folder's size
+_DISK_FORMAT = 1  # bump when the files' content changes: old files are misses
 USER_AGENT = "NyaaTorrent"
 # AniList allows roughly 30-90 requests a minute; past that it answers 429
 RATE_LIMIT_RETRIES = 2
@@ -49,27 +71,46 @@ class RateLimitedError(OSError):
         return "AniList is busy right now (too many requests). Try again in a minute."
 
 
-_QUERY = """
-query ($search: String) {
-  Media(search: $search, type: ANIME) {
-    siteUrl
-    idMal
-    title { romaji english native }
-    coverImage { extraLarge large color }
-    description(asHtml: false)
-    format
-    episodes
-    duration
-    status
-    season
-    seasonYear
-    averageScore
-    genres
-    studios(isMain: true) { nodes { name } }
-    nextAiringEpisode { episode timeUntilAiring }
-  }
-}
+SEARCH_CANDIDATES = 8  # AniList hits per search compared with the title
+
+_MEDIA_FIELDS = """
+  siteUrl
+  idMal
+  title { romaji english native }
+  synonyms
+  coverImage { extraLarge large color }
+  description(asHtml: false)
+  format
+  episodes
+  duration
+  status
+  season
+  seasonYear
+  averageScore
+  genres
+  studios(isMain: true) { nodes { name } }
+  nextAiringEpisode { episode timeUntilAiring }
 """
+
+
+_PAGE = """ {alias}: Page(perPage: $perPage) {{
+  media(search: {search}, type: ANIME) {{ ...show }}
+ }}
+"""
+
+
+def _search_query(with_short: bool) -> str:
+    """The show search; with a second, shorter search in the same request
+    (one HTTP request either way: that's what AniList's rate limit counts)."""
+    variables = ["$search: String", "$perPage: Int"]
+    pages = [_PAGE.format(alias="full", search="$search")]
+    if with_short:
+        variables.append("$short: String")
+        pages.append(_PAGE.format(alias="short", search="$short"))
+    return (
+        f"query ({', '.join(variables)}) {{\n{''.join(pages)}}}\n"
+        f"fragment show on Media {{{_MEDIA_FIELDS}}}\n"
+    )
 
 
 @dataclass(frozen=True)
@@ -99,45 +140,6 @@ class AnimeInfo:
         return MAL_ANIME_URL.format(id=self.mal_id) if self.mal_id else ""
 
 
-# ── Guessing the show from a release name ────────────────────────────────────
-
-_BRACKETS_RE = re.compile(r"\[[^\]]*\]|\{[^}]*\}")
-_PARENS_RE = re.compile(r"\([^)]*\)")
-_EXTENSION_RE = re.compile(r"\.(mkv|mp4|avi|m4v|webm|ts|mov|wmv|flv)$", re.I)
-# Everything from the episode/season/quality marker onwards is not the title
-_CUT_RE = re.compile(
-    r"(\s[-–]\s*\d{1,4}(v\d)?\b"  # " - 05", " - 12v2"
-    r"|\s[-–]\s*S\d+"  # " - S02E01"
-    r"|\bS\d{1,2}(E\d{1,3})?\b"  # "S01E05", "S02"
-    r"|\b(E|EP|Episode)\s?\d{1,4}\b"
-    r"|\b(Season|Saison)\s?\d+"
-    r"|\b\d{1,2}(st|nd|rd|th) Season"
-    r"|\b(480|540|720|1080|2160)p\b"
-    r"|\b(BD|BDRip|BluRay|WEB(-?DL|Rip)?|HEVC|x26[45]|AV1|Batch|Complete|Dual)\b"
-    r"|\s\|\s)",
-    re.I,
-)
-
-
-def guess_title(release_name: str) -> str:
-    """The show's name from a torrent name.
-
-    "[SubsPlease] Sousou no Frieren - 28 (1080p) [A1B2].mkv" -> "Sousou no Frieren"
-    """
-    name = _EXTENSION_RE.sub("", release_name.strip())
-    name = _BRACKETS_RE.sub(" ", name)
-    name = _PARENS_RE.sub(" ", name)
-    name = name.replace("_", " ")
-    if name.count(".") >= 2 and " " not in name.strip():
-        name = name.replace(".", " ")  # Dotted.Release.Names
-    name = re.sub(r"\s+", " ", name)
-    match = _CUT_RE.search(name)
-    if match and match.start() > 0:
-        name = name[: match.start()]
-    name = name.strip(" -–_.:")
-    return name or release_name
-
-
 # ── AniList ──────────────────────────────────────────────────────────────────
 
 
@@ -151,6 +153,9 @@ def _clean_synopsis(text: str | None) -> str:
 
 
 _now = time.monotonic  # the clock of the cooldowns (tests replace it)
+# The clock of the disk cache: it must survive restarts and reboots, which
+# time.monotonic doesn't (tests replace it)
+_wall_now = time.time
 _busy_lock = threading.Lock()
 _busy_until = 0.0  # _now() until which AniList is not asked
 
@@ -279,46 +284,98 @@ _info_cache: _SingleFlight[AnimeInfo | None] = _SingleFlight(maxsize=256)
 _image_cache: _SingleFlight[bytes] = _SingleFlight(maxsize=256)
 
 
-def show_key(title: str) -> str:
-    """The cache key of a show title: case, punctuation and spacing don't
-    matter ("One Piece", "one.piece", "ONE PIECE " are the same show)."""
-    return " ".join(re.sub(r"[\W_]+", " ", title.casefold()).split())
+def clear_caches(disk: bool = False) -> None:
+    """Forget remembered lookups, images and AniList's rate limit (tests).
 
-
-def clear_caches() -> None:
-    """Forget remembered lookups, images and AniList's rate limit (tests)."""
+    Memory only, like a restart; `disk` also deletes the saved show details
+    and Home page rows (not the covers)."""
     global _busy_until
     _info_cache.clear()
     _image_cache.clear()
     with _busy_lock:
         _busy_until = 0.0
+    if disk:
+        with contextlib.suppress(OSError):
+            for path in INFO_CACHE_DIR.iterdir():
+                with contextlib.suppress(OSError):
+                    path.unlink()
 
 
 def fetch_anime_info(title: str, retry_errors: bool = False) -> AnimeInfo | None:
-    """Look `title` up on AniList. None if nothing matches.
+    """Look `title` up on AniList. None if nothing matches well enough.
 
     Each show is asked once per run, however many cards (episodes, release
     groups, resolutions...) ask for it at once; their titles are compared by
-    show_key(). A recent failure is raised again without asking AniList,
-    unless `retry_errors` (the user asked again).
+    show_key(). The answer is also saved on disk (INFO_CACHE_DIR) for the
+    next runs: found for INFO_TTL, not found for NOT_FOUND_TTL. A recent
+    failure is raised again without asking AniList, unless `retry_errors`
+    (the user asked again); failures are never saved.
 
     Raises OSError on network problems.
     """
     title = title.strip()
     key = show_key(title) or title
-    return _info_cache.get(key, lambda: _lookup(title), retry_errors)
+    return _info_cache.get(key, lambda: _saved_lookup(key, title), retry_errors)
+
+
+def _saved_lookup(key: str, title: str) -> AnimeInfo | None:
+    """From the disk cache, else from AniList (then saved)."""
+    hit, info = _read_info(key)
+    if hit:
+        return info
+    info = _lookup(title)  # an error isn't saved: it propagates
+    _write_info(key, info)
+    return info
 
 
 def _lookup(title: str) -> AnimeInfo | None:
+    # AniList is asked for the show's name; the season and "Movie"/"OVA"
+    # pick among its hits. Its first words are searched too: AniList finds
+    # nothing for a word that's a little off ("Frieren Beyond Journeys End",
+    # from a dotted release name, for "Journey's").
+    search = split_title(title).name or title
+    short = short_search(search)
+    variables = {"search": search, "perPage": SEARCH_CANDIDATES}
+    if short:
+        variables["short"] = short
     try:
-        data = _post(_QUERY, {"search": title})
+        data = _post(_search_query(bool(short)), variables)
     except urllib.error.HTTPError as exc:
         if exc.code == 404:  # AniList answers "Not Found." when nothing matches
             return None
         raise
-    media = (data.get("data") or {}).get("Media")
-    if not media:
-        return None
+    pages = data.get("data") or {}
+    hits, seen = [], set()
+    for page in ("full", "short"):
+        for media in (pages.get(page) or {}).get("media") or []:
+            if not isinstance(media, dict):
+                continue
+            ident = media.get("siteUrl") or id(media)
+            if ident not in seen:
+                seen.add(ident)
+                hits.append(media)
+    candidates = [_candidate(media) for media in hits]
+    index = best_match(title, candidates)
+    if index is None:
+        return None  # nothing close enough: no cover beats a wrong one
+    return _to_info(hits[index], title)
+
+
+def _candidate(media: dict) -> Candidate:
+    titles = media.get("title") or {}
+    names = (
+        titles.get("romaji"),
+        titles.get("english"),
+        titles.get("native"),
+        *(media.get("synonyms") or ()),
+    )
+    return Candidate(
+        names=tuple(name for name in names if isinstance(name, str) and name),
+        format=media.get("format") or "",
+    )
+
+
+def _to_info(media: dict, title: str) -> AnimeInfo:
     titles = media.get("title") or {}
     cover = media.get("coverImage") or {}
     season = " ".join(
@@ -349,6 +406,192 @@ def _lookup(title: str) -> AnimeInfo | None:
         next_episode_in=airing.get("timeUntilAiring"),
         mal_id=media.get("idMal"),
     )
+
+
+# ── Disk cache of show details and Home rows ─────────────────────────────────
+#
+# INFO_CACHE_DIR/<sha1 of show_key>.json:
+#   {"format": 1, "key": show_key, "saved": unix time, "expires": unix time,
+#    "info": {AnimeInfo fields} or null (not found)}
+# INFO_CACHE_DIR/home.json:
+#   {"format": 1, "key": "WINTER 2026", "saved": ..., "expires": ...,
+#    "sections": [[heading, [{HomeEntry fields}, ...]], ...]}
+# Written to a temporary file, then renamed over the old one. A missing,
+# corrupt, expired or other-format file is a miss, never an error.
+
+HOME_FILE = "home.json"
+_prune_lock = threading.Lock()
+_writes_until_prune = 0  # 0: check on the first write of the run
+
+
+def _info_path(key: str) -> Path:
+    return INFO_CACHE_DIR / (hashlib.sha1(key.encode()).hexdigest() + ".json")
+
+
+def _read_json(path: Path, key: str) -> dict | None:
+    """A saved entry for `key` that hasn't expired, else None."""
+    try:
+        with open(path, encoding="utf-8") as file:
+            entry = json.load(file)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(entry, dict) or entry.get("format") != _DISK_FORMAT:
+        return None
+    saved, expires = entry.get("saved"), entry.get("expires")
+    if entry.get("key") != key or not all(
+        isinstance(t, (int, float)) for t in (saved, expires)
+    ):
+        return None
+    now = _wall_now()
+    # Saved "in the future": the clock was turned back, don't trust the age
+    if not saved - 60 <= now < expires:
+        return None
+    return entry
+
+
+def _write_json(path: Path, entry: dict) -> None:
+    partial = path.with_name(f"{path.name}.{threading.get_ident()}.part")
+    try:
+        INFO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        partial.write_text(json.dumps(entry, ensure_ascii=False), encoding="utf-8")
+        os.replace(partial, path)  # never a half-written file
+    except (OSError, TypeError, ValueError):  # caching is only an optimization
+        with contextlib.suppress(OSError):
+            partial.unlink(missing_ok=True)
+
+
+def _aged(seconds: object, age: float) -> int | None:
+    """A countdown saved `age` seconds ago, as of now."""
+    if not isinstance(seconds, int) or isinstance(seconds, bool):
+        return None
+    return max(0, seconds - int(age))
+
+
+def _from_json[T](cls: type[T], data: object) -> T:
+    """A dataclass from its saved fields; TypeError/ValueError if they don't
+    fit (an old or damaged file)."""
+    if not isinstance(data, dict):
+        raise TypeError("not an object")
+    values = {}
+    for f in fields(cls):  # type: ignore[arg-type]
+        if f.name not in data:
+            continue
+        value = data[f.name]
+        kind = str(f.type)
+        if kind.startswith("tuple"):
+            if not isinstance(value, list) or not all(
+                isinstance(v, str) for v in value
+            ):
+                raise ValueError(f.name)
+            value = tuple(value)
+        elif kind == "str":
+            if not isinstance(value, str):
+                raise ValueError(f.name)
+        elif kind.startswith("int"):
+            if value is not None and (
+                not isinstance(value, int) or isinstance(value, bool)
+            ):
+                raise ValueError(f.name)
+        values[f.name] = value
+    return cls(**values)
+
+
+def _read_info(key: str) -> tuple[bool, AnimeInfo | None]:
+    """(hit, info): a saved lookup of `key` (info None: not found)."""
+    entry = _read_json(_info_path(key), key)
+    if entry is None or "info" not in entry:
+        return False, None
+    if entry["info"] is None:
+        return True, None
+    try:
+        info = _from_json(AnimeInfo, entry["info"])
+    except (TypeError, ValueError):
+        return False, None
+    if info.next_episode_in is not None:
+        age = _wall_now() - entry["saved"]
+        info = replace(info, next_episode_in=_aged(info.next_episode_in, age))
+    return True, info
+
+
+def _write_info(key: str, info: AnimeInfo | None) -> None:
+    now = _wall_now()
+    if info is None:
+        ttl = NOT_FOUND_TTL
+    else:
+        ttl = INFO_TTL
+        if info.next_episode_in is not None:  # its countdown goes stale then
+            ttl = min(ttl, max(info.next_episode_in, 3600))
+    entry = {
+        "format": _DISK_FORMAT,
+        "key": key,
+        "saved": now,
+        "expires": now + ttl,
+        "info": None if info is None else asdict(info),
+    }
+    _write_json(_info_path(key), entry)
+    _maybe_prune()
+
+
+def _maybe_prune() -> None:
+    """Keep the folder to MAX_INFO_FILES shows: forget the oldest."""
+    global _writes_until_prune
+    with _prune_lock:
+        if _writes_until_prune > 0:
+            _writes_until_prune -= 1
+            return
+        _writes_until_prune = PRUNE_EVERY
+        try:
+            files = [
+                (path.stat().st_mtime, path)
+                for path in INFO_CACHE_DIR.iterdir()
+                if path.name != HOME_FILE
+            ]
+        except OSError:
+            return
+        if len(files) <= MAX_INFO_FILES:
+            return
+        files.sort(key=lambda item: item[0])
+        for _mtime, path in files[: len(files) - PRUNE_TO]:
+            with contextlib.suppress(OSError):
+                path.unlink()
+
+
+def _read_home(key: str) -> list[tuple[str, list[HomeEntry]]] | None:
+    entry = _read_json(INFO_CACHE_DIR / HOME_FILE, key)
+    if entry is None:
+        return None
+    age = _wall_now() - entry["saved"]
+    try:
+        sections = []
+        for heading, items in entry["sections"]:
+            if not isinstance(heading, str) or not isinstance(items, list):
+                return None
+            entries = []
+            for item in items:
+                home = _from_json(HomeEntry, item)
+                if home.next_episode_in is not None:
+                    home = replace(
+                        home, next_episode_in=_aged(home.next_episode_in, age)
+                    )
+                entries.append(home)
+            sections.append((heading, entries))
+    except (KeyError, TypeError, ValueError):
+        return None
+    return sections or None
+
+
+def _write_home(key: str, sections: list[tuple[str, list[HomeEntry]]]) -> None:
+    now = _wall_now()
+    entry = {
+        "format": _DISK_FORMAT,
+        "key": key,
+        "saved": now,
+        "expires": now + HOME_TTL,
+        "sections": [
+            [heading, [asdict(e) for e in entries]] for heading, entries in sections
+        ],
+    }
+    _write_json(INFO_CACHE_DIR / HOME_FILE, entry)
 
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # covers are a few hundred KB
@@ -413,18 +656,6 @@ class HomeEntry:
     next_episode_in: int | None = None  # seconds
 
 
-_SEQUEL_RE = re.compile(
-    r"\s*(\b\d+(st|nd|rd|th) Season\b|\bSeason \d+\b|\bPart \d+\b|\b2nd Cour\b)",
-    re.I,
-)
-
-
-def search_term(title: str) -> str:
-    """What to search nyaa for: release names rarely say "2nd Season"."""
-    term = _SEQUEL_RE.sub("", title).strip(" :-")
-    return term or title
-
-
 def season_of(date: datetime.date) -> tuple[str, int]:
     return SEASONS[(date.month - 1) // 3], date.year
 
@@ -471,9 +702,25 @@ def fetch_home_sections(
 ) -> list[tuple[str, list[HomeEntry]]]:
     """All home page rows in a single AniList request: [(heading, entries)].
 
+    Saved on disk for HOME_TTL (per season: the rows' filters depend on it),
+    so a restart shows them without asking AniList.
+
     Raises OSError on network problems.
     """
-    sections = home_sections(today or datetime.date.today())
+    today = today or datetime.date.today()
+    season, year = season_of(today)
+    cache_key = f"{season} {year}"
+    saved = _read_home(cache_key)
+    if saved is not None:
+        return saved
+    result = _fetch_home_sections(today)
+    if result:  # an empty answer isn't worth keeping
+        _write_home(cache_key, result)
+    return result
+
+
+def _fetch_home_sections(today: datetime.date) -> list[tuple[str, list[HomeEntry]]]:
+    sections = home_sections(today)
     parts = [
         f"{key}: Page(perPage: {HOME_ITEMS_PER_SECTION}) {{\n"
         f"    media(type: ANIME, isAdult: false, {args}) {{{_HOME_FIELDS}    }}\n"

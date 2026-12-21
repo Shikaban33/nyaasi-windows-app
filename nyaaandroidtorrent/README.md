@@ -15,8 +15,8 @@ runs on Android 8.0 and newer.
 
 0. **One-time: a GitHub token.** The streaming library
    `io.github.shikaban33:torrent-engine` comes from GitHub Packages
-   (`https://maven.pkg.github.com/Shikaban33/trixx`), which needs a token even
-   to download, and the account must be able to read `Shikaban33/trixx`. Make a
+   (`https://maven.pkg.github.com/Shikaban33/project-packages`), which needs a token even
+   to download, and the account must be able to read `Shikaban33/project-packages`. Make a
    GitHub **personal access token (classic)** with the `read:packages` scope
    (GitHub → Settings → Developer settings → Personal access tokens) and put it
    in `~/.gradle/gradle.properties` (your user folder,
