@@ -130,6 +130,9 @@ dependencies {
     // Brings its own R8 keep rules (go.**, its gobind classes) and the INTERNET permission.
     // Only one gomobile library may be in the app (go.Seq, libgojni.so)
     implementation(libs.torrent.engine)
+    // Release names: quality chips, safety warnings, batch episode files, "can this device decode it"
+    // (plain Kotlin/JVM from the same GitHub Packages repository; the app's glue is torrent/ReleaseChecks.kt)
+    implementation(libs.release.picker)
 
     implementation(libs.okhttp)
     implementation(libs.coil.compose)

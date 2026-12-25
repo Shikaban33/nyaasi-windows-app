@@ -15,7 +15,7 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 URL = (
     "https://github.com/Shikaban33/project-packages/releases/download/"
     f"torrent-engine-v{VERSION}/torrentengine.exe"

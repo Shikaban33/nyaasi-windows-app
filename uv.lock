@@ -213,6 +213,7 @@ dependencies = [
     { name = "pydantic" },
     { name = "pyside6" },
     { name = "python-vlc" },
+    { name = "release-picker" },
     { name = "versioning" },
 ]
 
@@ -230,6 +231,7 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.13.4" },
     { name = "pyside6", specifier = ">=6.11.1" },
     { name = "python-vlc", specifier = ">=3.0.21203" },
+    { name = "release-picker", url = "https://github.com/Shikaban33/project-packages/releases/download/release-picker-v0.2.0/release_picker-0.2.0-py3-none-any.whl" },
     { name = "versioning", url = "https://github.com/Shikaban33/project-packages/releases/download/versioning-v0.1.1/versioning-0.1.1-py3-none-any.whl" },
 ]
 
@@ -521,6 +523,14 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/85/9f/01a1a99704853cb63f253eea009390c88e7131c67e66a0a02099a8c917cb/pywin32-ctypes-0.2.3.tar.gz", hash = "sha256:d162dc04946d704503b2edc4d55f3dba5c1d539ead017afa00142c38b9885755", size = 29471, upload-time = "2024-08-14T10:15:34.626Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/de/3d/8161f7711c017e01ac9f008dfddd9410dff3674334c233bde66e7ba65bbf/pywin32_ctypes-0.2.3-py3-none-any.whl", hash = "sha256:8a1513379d709975552d202d942d9837758905c8d01eb82b8bcc30918929e7b8", size = 30756, upload-time = "2024-08-14T10:15:33.187Z" },
+]
+
+[[package]]
+name = "release-picker"
+version = "0.2.0"
+source = { url = "https://github.com/Shikaban33/project-packages/releases/download/release-picker-v0.2.0/release_picker-0.2.0-py3-none-any.whl" }
+wheels = [
+    { url = "https://github.com/Shikaban33/project-packages/releases/download/release-picker-v0.2.0/release_picker-0.2.0-py3-none-any.whl", hash = "sha256:bb09db1f1b4d3b3585826149928a28ef7c46b410dc86c6039e6d364e8f6ebd72" },
 ]
 
 [[package]]

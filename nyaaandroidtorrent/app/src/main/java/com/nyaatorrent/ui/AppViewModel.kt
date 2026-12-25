@@ -7,20 +7,24 @@ import com.nyaatorrent.NyaaApp
 import com.nyaatorrent.data.AniList
 import com.nyaatorrent.data.AnimeInfo
 import com.nyaatorrent.data.AppSettings
+import com.nyaatorrent.data.ENGINE_VLC
 import com.nyaatorrent.data.HomeSection
 import com.nyaatorrent.data.NyaaClient
 import com.nyaatorrent.data.SearchResult
 import com.nyaatorrent.data.guessTitle
+import com.nyaatorrent.player.DeviceDecoders
 import com.nyaatorrent.player.LocalSource
 import com.nyaatorrent.player.PlaybackSource
 import com.nyaatorrent.player.PlayerController
 import com.nyaatorrent.player.TorrentSource
 import com.nyaatorrent.torrent.DownloadItem
 import com.nyaatorrent.torrent.EpisodeList
+import com.nyaatorrent.torrent.ReleaseWarnings
 import com.nyaatorrent.torrent.StreamCache
 import com.nyaatorrent.torrent.StreamSession
 import com.nyaatorrent.torrent.StreamingSession
 import com.nyaatorrent.torrent.VideoFile
+import com.nyaatorrent.torrent.releaseWarnings as checkRelease
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -224,6 +228,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 EpisodesState.Failed(e.message ?: "Couldn't reach Nyaa")
             }
         }
+    }
+
+    // ── Release warnings (safety, device decoders) ───────────────────────────
+
+    /** Releases whose safety warning the user answered "anyway" to, this session (info hashes). */
+    private val safetyAccepted = mutableSetOf<String>()
+    /** Releases the user plays anyway though this device can't decode them in hardware, this session. */
+    private val decodeAccepted = mutableSetOf<String>()
+
+    init {
+        // MediaCodecList takes a moment: read it before the first Watch needs it
+        viewModelScope.launch(Dispatchers.Default) { runCatching { DeviceDecoders.warmUp() } }
+    }
+
+    /**
+     * What to tell the user before watching ([forWatch]) or downloading [result]: its safety
+     * warnings and, for Watch, whether this device decodes it in hardware. Empty: no question.
+     */
+    fun releaseWarnings(result: SearchResult, forWatch: Boolean): ReleaseWarnings = checkRelease(
+        name = result.name,
+        sizeText = result.size,
+        caps = if (forWatch) DeviceDecoders.caps else null,
+        vlc = settings.value.playerEngine == ENGINE_VLC,
+        safetyAccepted = result.key in safetyAccepted,
+        decodeAccepted = result.key in decodeAccepted,
+    )
+
+    /** The user said "anyway" to [warnings]: don't ask again about this release this session. */
+    fun acceptWarnings(result: SearchResult, warnings: ReleaseWarnings) {
+        if (warnings.safety.isNotEmpty()) safetyAccepted += result.key
+        if (warnings.decode != null) decodeAccepted += result.key
     }
 
     // ── Library ──────────────────────────────────────────────────────────────

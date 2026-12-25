@@ -32,12 +32,14 @@ import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.VideoLibrary
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -70,7 +72,12 @@ import com.nyaatorrent.ui.AppViewModel
 import com.nyaatorrent.ui.CardActions
 import com.nyaatorrent.ui.DetailsState
 import com.nyaatorrent.ui.EpisodesState
+import com.nyaatorrent.torrent.ReleaseWarnings
 import com.nyaatorrent.torrent.VideoFile
+import com.nyaatorrent.torrent.parseRelease
+import com.nyaatorrent.torrent.qualityChips
+import com.nyaatorrent.torrent.safetyBadges
+import com.nyaatorrent.torrent.safetyCheck
 import com.nyaatorrent.ui.components.Badge
 import com.nyaatorrent.ui.components.ButtonKind
 import com.nyaatorrent.ui.components.Chip
@@ -110,6 +117,20 @@ fun ResultCard(
     val watchButton = watchFocus ?: ownWatchFocus
     var episodesOpen by remember(result.key) { mutableStateOf(false) }
     val lite = vm.settings.collectAsStateWithLifecycle().value.liteMode
+    // What the name says (release-picker, torrent/ReleaseChecks.kt): quality chips and safety badges
+    val release = remember(result.name) { parseRelease(result.name) }
+    val chips = remember(release) { qualityChips(release) }
+    val warningBadges = remember(result.name, result.size) { safetyBadges(safetyCheck(result.name, result.size, release)) }
+    // Watch / Download on a flagged release (or one this device can't decode in hardware) ask first
+    var confirm by remember(result.key) { mutableStateOf<PendingConfirm?>(null) }
+    fun guarded(forWatch: Boolean, action: () -> Unit) {
+        val warnings = vm.releaseWarnings(result, forWatch)
+        if (warnings.isEmpty) {
+            action()
+        } else {
+            confirm = PendingConfirm(forWatch, warnings, action)
+        }
+    }
     // Looking at it: get its torrent ready so Watch starts at once
     LaunchedEffect(result.key, expanded, episodesOpen) {
         if (expanded || episodesOpen) vm.prewarm(result)
@@ -144,11 +165,18 @@ fun ResultCard(
                     }
                     Spacer(Modifier.height(8.dp))
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        for (badge in warningBadges) Badge(badge.text, if (badge.danger) p.error else p.warn)
                         Badge(result.size, p.primary)
                         Badge("${result.seeders} seeders", p.ok)
                         Badge("${result.leechers} leechers", p.warn)
                         if (result.trusted) Badge("Trusted", p.ok)
                         if (result.date.isNotEmpty()) Badge(result.date, p.muted)
+                    }
+                    if (chips.isNotEmpty()) {
+                        Spacer(Modifier.height(6.dp))
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            for (chip in chips) Chip(chip)
+                        }
                     }
                     if (info.isNotEmpty()) {
                         Spacer(Modifier.height(6.dp))
@@ -166,10 +194,10 @@ fun ResultCard(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 PillButton(
-                    "Watch", { actions.onWatch(result) }, Modifier.focusRequester(watchButton),
+                    "Watch", { guarded(forWatch = true) { actions.onWatch(result) } }, Modifier.focusRequester(watchButton),
                     kind = ButtonKind.PRIMARY, icon = Icons.Filled.PlayArrow, compact = true,
                 )
-                PillButton("Download", { actions.onDownload(result) }, icon = Icons.Filled.Download, compact = true)
+                PillButton("Download", { guarded(forWatch = false) { actions.onDownload(result) } }, icon = Icons.Filled.Download, compact = true)
                 PillButton(
                     "Episodes", { episodesOpen = !episodesOpen },
                     icon = Icons.Filled.VideoLibrary, compact = true,
@@ -183,7 +211,7 @@ fun ResultCard(
             enter = expandVertically(tween(EXPAND_MS)) + fadeIn(tween(EXPAND_MS)),
             exit = shrinkVertically(tween(EXPAND_MS)) + fadeOut(tween(EXPAND_MS / 2)),
         ) {
-            EpisodeList(result, vm)
+            EpisodeList(result, vm) { episode -> guarded(forWatch = true) { vm.watchEpisode(result, episode) } }
         }
         AnimatedVisibility(
             visible = expanded && !lite, // Lite mode: no AniList details
@@ -193,11 +221,50 @@ fun ResultCard(
             AnimeDetails(result.name, vm)
         }
     }
+    confirm?.let { c ->
+        ReleaseWarningDialog(
+            c, result.name,
+            onConfirm = {
+                vm.acceptWarnings(result, c.warnings)
+                confirm = null
+                c.action()
+            },
+            onDismiss = { confirm = null },
+        )
+    }
 }
 
-/** The torrent's video files; selecting one starts watching it. */
+/** Watch or Download waiting for the user's answer to [warnings]. */
+private class PendingConfirm(val forWatch: Boolean, val warnings: ReleaseWarnings, val action: () -> Unit)
+
+/** Why this release is flagged (or may not play well here), with "... anyway" and Cancel. */
 @Composable
-private fun EpisodeList(result: SearchResult, vm: AppViewModel) {
+private fun ReleaseWarningDialog(c: PendingConfirm, name: String, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    val p = LocalPalette.current
+    val unsafe = c.warnings.safety.isNotEmpty()
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (unsafe) "This release looks suspicious" else "This device may struggle with this video") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(name, color = p.muted, fontSize = 13.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                for (reason in c.warnings.safety) Text("• $reason")
+                c.warnings.decode?.let { Text("• $it") }
+            }
+        },
+        confirmButton = {
+            TextButton(onConfirm) {
+                Text(if (c.forWatch) "Watch anyway" else "Download anyway", color = if (unsafe) p.error else p.primary)
+            }
+        },
+        dismissButton = { TextButton(onDismiss) { Text("Cancel") } },
+        containerColor = p.popup,
+    )
+}
+
+/** The torrent's video files; selecting one starts watching it ([onPlay]). */
+@Composable
+private fun EpisodeList(result: SearchResult, vm: AppViewModel, onPlay: (VideoFile) -> Unit) {
     val p = LocalPalette.current
     val state by remember(result.key) { vm.episodesFor(result) }.collectAsStateWithLifecycle()
     val history by vm.history.collectAsStateWithLifecycle()
@@ -231,7 +298,7 @@ private fun EpisodeList(result: SearchResult, vm: AppViewModel) {
                         }
                         EpisodeRow(
                             episode, status, watched = saved?.isFinished == true, current = episode.path == last,
-                        ) { vm.watchEpisode(result, episode) }
+                        ) { onPlay(episode) }
                     }
                 }
             }

@@ -478,7 +478,7 @@ class PlayerController(
 }
 
 /** Start downloading the next episode when this much of the current one is left. */
-private const val PRELOAD_BEFORE_END_MS = 3 * 60_000L
+private const val PRELOAD_BEFORE_END_MS = 5 * 60_000L // start downloading the next episode then
 
 /** How often the playing episode's status (and the stall watchdog) is polled. */
 private const val STATUS_POLL_MS = 500L

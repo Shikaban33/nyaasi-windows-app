@@ -13,6 +13,8 @@ dependencies = [
     "python-vlc>=3.0.21203",
     # Versions from git tags (project-packages/versioning)
     "versioning @ https://github.com/Shikaban33/project-packages/releases/download/versioning-v0.1.1/versioning-0.1.1-py3-none-any.whl",
+    # Release-name checks and batch episode order (project-packages/release-picker)
+    "release-picker @ https://github.com/Shikaban33/project-packages/releases/download/release-picker-v0.2.0/release_picker-0.2.0-py3-none-any.whl",
 ]
 
 [project.scripts]

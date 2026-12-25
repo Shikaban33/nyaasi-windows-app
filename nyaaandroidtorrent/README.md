@@ -6,15 +6,18 @@ from AniList. It's one app: phones get a bottom bar, and TVs and tablets get
 a sidebar you can use with the remote.
 
 Built with Kotlin 2.5, Jetpack Compose, Media3 (ExoPlayer), libVLC, the
-`torrent-engine` streaming library (anacrolix/torrent, shared with Trixx) and
-libtorrent4j (the same libtorrent engine as the desktop app, for downloads), on
+`torrent-engine` streaming library (anacrolix/torrent, shared with Trixx), the
+`release-picker` package (release names: quality, safety, episode files, device
+decoders) and libtorrent4j (the same libtorrent engine as the desktop app, for
+downloads), on
 Android Gradle Plugin 9.5 and Gradle 9.6, targeting Android 17 (API 37). It
 runs on Android 8.0 and newer.
 
 ## Build the APK
 
 0. **One-time: a GitHub token.** The streaming library
-   `io.github.shikaban33:torrent-engine` comes from GitHub Packages
+   `io.github.shikaban33:torrent-engine` and `io.github.shikaban33:release-picker`
+   come from GitHub Packages
    (`https://maven.pkg.github.com/Shikaban33/project-packages`), which needs a token even
    to download, and the account must be able to read `Shikaban33/project-packages`. Make a
    GitHub **personal access token (classic)** with the `read:packages` scope
@@ -28,7 +31,7 @@ runs on Android 8.0 and newer.
    ```
 
    Or set the environment variables `GITHUB_ACTOR` and `GITHUB_TOKEN`. Without
-   it Gradle fails to resolve `torrent-engine` (401).
+   it Gradle fails to resolve `torrent-engine` and `release-picker` (401).
 1. Install [Android Studio](https://developer.android.com/studio). It brings the
    JDK and the Android SDK.
 2. **File → Open** this `nyaaandroidtorrent` folder and let Gradle sync. The
@@ -115,6 +118,31 @@ Streams (`app/src/main/java/com/nyaatorrent/torrent`) go through the shared
 - Watching a download while it downloads uses the download's own libtorrent
   torrent instead (`StreamSession`), so its files and priorities stay the
   download's.
+
+## Release checks (the release-picker package)
+
+`io.github.shikaban33:release-picker` (plain Kotlin/JVM, version in
+`gradle/libs.versions.toml`) reads release names. The app's glue is
+`torrent/ReleaseChecks.kt` (with an anime parser on top of the package's) and
+`player/DeviceDecoders.kt`:
+
+- **Quality chips** on each result: resolution, codec, 10-bit, HDR / Dolby
+  Vision and audio format, only those the name names.
+- **Safety:** a red-flag name (password, codec, .exe, keygen, crack) or a size
+  far too small for an anime episode (about 24 min at the named resolution)
+  gets a warning badge, and Watch / Download ask first, saying why. The size is
+  judged only for a single episode or a numbered range ("01-12"); season packs
+  and batches without a count aren't judged.
+- **Batch episode lists:** episodes in number order ("2" before "10", season by
+  season), samples left out, creditless openings and endings (NCOP/NCED) after
+  the episodes, and files in extras folders (Extras, Bonus...: often OVAs and
+  specials) last, so they stay playable. Only the list and its order change; which
+  pieces download doesn't.
+- **"Can this device play it?":** the hardware decoders are read once from
+  `MediaCodecList`. Before Watch on a release they can't decode (e.g. 1080p
+  10-bit HEVC on a phone without Main10), the app says so: with VLC it plays in
+  software but may stutter or drain the battery; Android's player may not play
+  it at all. "Watch anyway" is remembered for that release until the app closes.
 
 ## Notes
 

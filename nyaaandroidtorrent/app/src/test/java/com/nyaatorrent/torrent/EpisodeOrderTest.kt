@@ -5,7 +5,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 
-/** Episode order (sortEpisodes, used by StreamSession.videoFilesOf), VideoFile names, Nyaa .torrent URLs. */
+/**
+ * Episode order (sortEpisodes, used by StreamSession.videoFilesOf and goVideoFiles; see also
+ * ReleaseChecksTest), VideoFile names, Nyaa .torrent URLs.
+ */
 class EpisodeOrderTest {
     private fun v(index: Int, path: String) = VideoFile(index, path, 100)
 
@@ -25,15 +28,11 @@ class EpisodeOrderTest {
         assertEquals(listOf(2, 1, 0), sortEpisodes(files).map { it.index })
     }
 
-    /**
-     * Current behaviour, not a goal: there is no natural sort, so unpadded
-     * numbers sort as text ("10" before "2"). Releases zero-pad episode
-     * numbers, so this rarely shows. Change this test if natural sort is added.
-     */
+    /** Episode numbers sort as numbers (release-picker's fileEpisode), not as text: "2" before "10". */
     @Test
-    fun unpaddedNumbersSortAsText() {
+    fun unpaddedNumbersSortAsNumbers() {
         val files = listOf(v(0, "Show - 2.mkv"), v(1, "Show - 10.mkv"), v(2, "Show - 1.mkv"))
-        assertEquals(listOf(2, 1, 0), sortEpisodes(files).map { it.index })
+        assertEquals(listOf(2, 0, 1), sortEpisodes(files).map { it.index })
     }
 
     @Test

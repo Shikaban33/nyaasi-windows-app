@@ -12,6 +12,7 @@ import com.nyaatorrent.torrent.LocalStreamServer
 import com.nyaatorrent.torrent.StreamingSession
 import com.nyaatorrent.torrent.TorrentDataSource
 import com.nyaatorrent.torrent.VideoFile
+import com.nyaatorrent.torrent.orderEpisodes
 import kotlinx.coroutines.delay
 import java.io.File
 
@@ -80,7 +81,11 @@ class LocalSource(private val root: File) : PlaybackSource {
     override val title: String = root.name
     private val files: List<File> by lazy {
         val all = if (root.isDirectory) root.walkTopDown().filter { it.isFile }.toList() else listOf(root)
-        all.filter { isVideoName(it.name) }.sortedBy { it.path.lowercase() }
+        val videos = all.filter { isVideoName(it.name) }
+        // The same episode order as a torrent's (samples and extras folders left out)
+        val base = root.parentFile ?: root
+        orderEpisodes(videos.mapIndexed { i, f -> VideoFile(i, f.relativeToOrSelf(base).path, f.length()) })
+            .map { videos[it.index] }
     }
 
     override suspend fun awaitReady(onStatus: (BufferStatus) -> Unit) {}

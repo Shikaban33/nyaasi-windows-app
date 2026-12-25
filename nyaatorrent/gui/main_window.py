@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
 from nyaatorrent.backend import categories
 from nyaatorrent.backend.library import Library, is_finished
 from nyaatorrent.backend.models import SearchResult
+from nyaatorrent.backend.release_checks import safety_check, safety_reasons
 from nyaatorrent.backend.search import SEARCH_FILTERS
 from nyaatorrent.backend.torrent_service import TorrentService
 from nyaatorrent.gui.easter_egg import EasterEggController
@@ -198,6 +199,8 @@ class MainWindow(QMainWindow):
         # Download state
         self.active_downloads: dict[int, ActiveDownload] = {}
         self._download_counter = 0
+        # Flagged releases (release_checks) the user chose to open: asked once
+        self._risky_ok: set[str] = set()
         # Rows for files already in the download folder, keyed by _normalize(name)
         self._existing_rows: dict[str, DownloadRow] = {}
         # Background deletes in progress: task id -> (path, row)
@@ -1054,13 +1057,35 @@ class MainWindow(QMainWindow):
 
     # ── Downloads ─────────────────────────────────────────────────────────────
 
-    def _download(self, magnet: str, name: str) -> None:
+    def _confirm_risky(self, magnet: str, name: str, size: str, action: str) -> bool:
+        """Ask before `action` ("Watch", "Download") on a release whose name or
+        size looks wrong (release_checks); once per release a session."""
+        reasons = safety_reasons(safety_check(name, size))
+        if not reasons or magnet in self._risky_ok:
+            return True
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("This release looks wrong")
+        box.setTextFormat(Qt.TextFormat.PlainText)  # names are not HTML
+        box.setText(f"{name}\n\n" + "\n\n".join(reasons))
+        go = box.addButton(f"{action} anyway", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        if box.clickedButton() is not go:
+            return False
+        self._risky_ok.add(magnet)
+        return True
+
+    def _download(self, magnet: str, name: str, size: str = "") -> None:
         if not magnet:
             QMessageBox.warning(
                 self, "Error", "No magnet link available for this torrent."
             )
             return
         if any(dl.magnet == magnet for dl in self.active_downloads.values()):
+            return
+        if not self._confirm_risky(magnet, name, size, "Download"):
             return
 
         folder = self._download_dir()
@@ -1198,6 +1223,8 @@ class MainWindow(QMainWindow):
             # Already streaming it: switch episodes instead of starting over
             self._player.play_episode(episode)
             self._navigate_to(PLAYER_PAGE)
+            return
+        if not self._confirm_risky(result.magnet, result.name, result.size, "Watch"):
             return
         if not self._release_player():
             return

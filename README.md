@@ -144,6 +144,8 @@ The output will be in `dist/`:
 
 The streaming engine `vendor/torrentengine/torrentengine.exe` is bundled into the exe. `make engine` (and `make build`, `make setup`) downloads it from the release of the `torrent-engine` package in [project-packages](https://github.com/Shikaban33/project-packages); the version is pinned in `scripts/fetch_engine.py`, and the Android app pins the same one in `nyaaandroidtorrent/gradle/libs.versions.toml`. Without the engine the exe streams with libtorrent.
 
+Search results get quality chips (1080p, HEVC, 10-bit...) and warnings for releases that look fake (far too small for an episode) or suspicious (an .exe, a password in the name) from the `release-picker` package of project-packages, a Python dependency pinned in `pyproject.toml`; the Android app pins the same version. Watch and Download ask first on a flagged release.
+
 ## Versions and Releases
 
 Both apps take their version from git tags `vX.Y.Z` through the `versioning` package of [project-packages](https://github.com/Shikaban33/project-packages) (a Python dependency, and its Gradle file `nyaaandroidtorrent/gradle/versioning.gradle.kts`), so there's no version number to edit:

@@ -124,7 +124,7 @@ class StreamSession(
     // getName(): libtorrent 2 only fills status().name() when asked (query_name)
     override fun name(): String = runCatching { handle.getName() }.getOrNull()?.ifBlank { null } ?: "Unknown"
 
-    /** Video files sorted by path. Requires metadata. */
+    /** Video files in episode order. Requires metadata. */
     override fun videoFiles(): List<VideoFile> =
         // No priority changes here: the torrent was added with nothing wanted,
         // or is a warm one fetching the episode's start. Unwanting every file
@@ -759,7 +759,7 @@ class StreamSession(
         const val METADATA_DIR = ".meta"
         private const val TAG = "StreamSession"
 
-        /** A torrent's video files sorted by path: its episodes, in order. */
+        /** A torrent's video files: its episodes, in order ([sortEpisodes]). */
         fun videoFilesOf(info: TorrentInfo): List<VideoFile> {
             val files = info.files()
             return (0 until files.numFiles())
@@ -802,8 +802,12 @@ class StreamSession(
 
 // ── Pure planning helpers (unit-tested in StreamSessionPlanTest) ─────────────
 
-/** Episodes in playing order: by path, ignoring case (no natural number sort). */
-internal fun sortEpisodes(files: List<VideoFile>): List<VideoFile> = files.sortedBy { it.path.lowercase() }
+/**
+ * Episodes in playing order ([orderEpisodes], ReleaseChecks.kt): samples and extras folders left
+ * out, numbered episodes by season and number, then creditless OP/ED and other unnumbered files.
+ * Only the list and its order: file priorities don't depend on it.
+ */
+internal fun sortEpisodes(files: List<VideoFile>): List<VideoFile> = orderEpisodes(files)
 
 /** What [planPriorities] decided: per-file and per-piece priorities, the LOW files, and a probe piece. */
 internal class PriorityPlan<P>(

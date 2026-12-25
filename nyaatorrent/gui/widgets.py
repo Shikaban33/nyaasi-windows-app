@@ -45,6 +45,13 @@ from PySide6.QtWidgets import (
 
 from nyaatorrent.backend.anime_info import fetch_anime_info, fetch_image, guess_title
 from nyaatorrent.backend.models import SearchResult
+from nyaatorrent.backend.release_checks import (
+    parse_release,
+    quality_chips,
+    safety_badges,
+    safety_check,
+    safety_reasons,
+)
 from nyaatorrent.gui.anime_details import AnimeDetailsPanel, rounded_cover
 from nyaatorrent.gui.styles import badge_style, palette, set_role
 from nyaatorrent.gui.utils import plain_tooltip, short_date
@@ -374,7 +381,9 @@ class ResultCard(QFrame):
         top.addWidget(watch_btn)
 
         download_btn = _pill_button("Download")
-        download_btn.clicked.connect(lambda: on_download(result.magnet, result.name))
+        download_btn.clicked.connect(
+            lambda: on_download(result.magnet, result.name, result.size)
+        )
         top.addWidget(download_btn)
         if cache_dir is not None:
             self.episodes_btn = _pill_button("Episodes")
@@ -395,6 +404,16 @@ class ResultCard(QFrame):
             self._badges.append((badge("Trusted"), "ok"))
         if date := short_date(result.date):
             self._badges.append((badge(date), "muted"))
+        # What the name says (1080p, HEVC, 10-bit...) and warnings (release-picker)
+        self._badges += [
+            (badge(chip), "muted") for chip in quality_chips(parse_release(result.name))
+        ]
+        check = safety_check(result.name, result.size)
+        reasons = "\n".join(safety_reasons(check))
+        for text, danger in safety_badges(check):
+            warning = badge(f"⚠ {text}")
+            warning.setToolTip(plain_tooltip(reasons))
+            self._badges.append((warning, "error" if danger else "warn"))
         for label, _color in self._badges:
             stats.addWidget(label)
         if info:  # e.g. "Last watched: Episode 05 at 12:34"

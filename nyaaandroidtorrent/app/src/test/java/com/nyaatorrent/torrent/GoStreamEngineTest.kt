@@ -25,7 +25,8 @@ class GoStreamEngineTest {
             VideoFile(6, "Show/Subs/Show - 01.ass", 1000),
             VideoFile(7, "Show/NCOP.MP4", 30 * mb),
         )
-        assertEquals(listOf(7, 3, 1), goVideoFiles(files).map { it.index })
+        // Numbered episodes first, the creditless opening (NCOP) after them
+        assertEquals(listOf(3, 1, 7), goVideoFiles(files).map { it.index })
     }
 
     @Test
