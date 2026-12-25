@@ -214,3 +214,10 @@ vendor/
 
 # Written by scripts/build_exe.py while it builds
 nyaatorrent/_build_version.py
+
+# Agent instructions, skills and all Markdown docs: kept locally, not in git
+.claude/
+CLAUDE.md
+*.md
+!README.md
+tests/README.md

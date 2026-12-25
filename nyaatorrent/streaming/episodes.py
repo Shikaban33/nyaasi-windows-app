@@ -14,8 +14,10 @@ from pathlib import Path, PurePath
 from urllib.parse import urlparse
 
 import libtorrent as lt
+from release_picker import file_episode, info_hash_of, is_extra_file
 
 from nyaatorrent.backend.models import SearchResult
+from nyaatorrent.backend.release_checks import parse_release
 from nyaatorrent.streaming.engine import METADATA_DIR_NAME, VideoFile, video_files_of
 
 TIMEOUT = 20  # seconds
@@ -36,6 +38,17 @@ _EPISODE_TITLE_RE = re.compile(
 )
 _WORD_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 _NUMBER_RE = re.compile(r"(\d+)")
+# The show's part of a file name (see _series_key): [group]/(year) tags out,
+# then everything from the episode marker on ("S01E05", " - 05", "Ep 05",
+# else a last bare number)
+_TAG_RE = re.compile(r"\[[^\]]*\]|\([^)]*\)|\{[^}]*\}")
+_EPISODE_MARKER_RE = re.compile(
+    r"(?<![a-z0-9])s\d{1,2}\s?e\d{1,4}(?![a-z0-9])"
+    r"|\s-\s+\d{1,4}(?:v\d+)?(?![^\W_])"  # " - 05", not " - 2nd Season - 05"
+    r"|(?<![a-z0-9])(?:e|ep|episode)\s?\d"
+)
+_SERIES_SPLIT_RE = re.compile(r"[\W_]+")  # any script's words, not only a-z
+_LAST_NUMBER_RE = re.compile(r"(?<![a-z0-9])\d{1,4}(?:v\d+)?\s*$")
 
 
 def _nyaa_https(url: str) -> str | None:
@@ -59,11 +72,9 @@ def torrent_url(result: SearchResult) -> str | None:
 
 
 def info_hash(magnet: str) -> str:
-    """The magnet's v1 info hash as hex ("" if it isn't a valid magnet)."""
-    try:
-        return str(lt.parse_magnet_uri(magnet).info_hashes.v1)
-    except RuntimeError:
-        return ""
+    """The magnet's v1 info hash as lower-case hex, a base32 one converted
+    (release-picker's info_hash_of); "" if it isn't a valid magnet."""
+    return info_hash_of(magnet) or ""
 
 
 def fetch_torrent(url: str, magnet: str, cache_dir: Path) -> lt.torrent_info:
@@ -130,13 +141,47 @@ def list_episodes(result: SearchResult, cache_dir: Path) -> list[VideoFile]:
 
 
 def order_episodes(videos: list[VideoFile]) -> list[VideoFile]:
-    """Episodes in watching order: numbers compared as numbers ("2" before
-    "10", "Season 2" before "Season 10", S01E02 by season then episode), the
-    episodes first, then specials (SP, OVA, a "Specials" folder), then extras
-    (NCOP/NCED, PVs, menus, an "Extras" folder). Samples are left out, unless
-    there is nothing else."""
-    kept = [v for v in videos if _kind(v.path) != _SAMPLE] or list(videos)
-    return sorted(kept, key=lambda v: (_kind(v.path), _natural_key(v.path)))
+    """Episodes in watching order: the episodes first, by season, folder,
+    show (the file name before its number: two shows in one folder stay
+    apart) and episode number (release-picker's file_episode with anime
+    naming: "2" before "10", S01E02 by season then episode), then specials
+    (SP, OVA, a "Specials" folder), then extras (NCOP/NCED, PVs, menus,
+    extras folders: also release-picker's is_extra_file). Unnumbered files
+    go after the numbered ones of their group, numbers in names compared by
+    value. Samples are left out, unless there is nothing else."""
+    kinds = {v.path: _kind(v.path) for v in videos}
+    kept = [v for v in videos if kinds[v.path] != _SAMPLE] or list(videos)
+    return sorted(kept, key=lambda v: (kinds[v.path], *_episode_key(v.path)))
+
+
+def _episode_key(path: str) -> tuple:
+    """Numbered files by (season, folder, show, episode); unnumbered ones
+    after them, by path. The show part keeps two shows in one folder ("Show
+    - 01", "Show Kai - 01") apart instead of interleaved by number."""
+    season, episodes = file_episode(path, parse_release)
+    if not episodes:
+        return (1, 0, [], [], 0, _natural_key(path))
+    pure = PurePath(path)
+    return (
+        0,
+        season or 0,
+        _natural_key(str(pure.parent)),
+        _natural_key(_series_key(pure.name)),
+        episodes[0],
+        _natural_key(path),
+    )
+
+
+def _series_key(name: str) -> str:
+    """The show's part of a file name, before the episode number: "[G] Show
+    Kai - 01v2 [1080p].mkv" -> "show kai", "Show.S02E05.mkv" -> "show"."""
+    stem = _TAG_RE.sub(" ", PurePath(name).stem.lower())
+    stem = re.sub(r"[._]", " ", stem)
+    if m := _EPISODE_MARKER_RE.search(stem):
+        stem = stem[: m.start()]
+    else:
+        stem = _LAST_NUMBER_RE.sub("", stem)
+    return " ".join(w for w in _SERIES_SPLIT_RE.split(stem) if w)
 
 
 _EPISODE, _SPECIAL, _EXTRA, _SAMPLE = range(4)
@@ -155,11 +200,24 @@ def _kind(path: str) -> int:
         words.update(w for w in _WORD_SPLIT_RE.split(stem) if w)
     if any(_SAMPLE_RE.fullmatch(w) for w in words):
         return _SAMPLE
-    if any(_EXTRA_RE.fullmatch(w) for w in words):
+    # Extras folders by release-picker (Extras, Bonus, Featurettes...), file
+    # names by the words above (NCOP, PV, menus: anime's own)
+    if _in_extras_folder(path) or any(_EXTRA_RE.fullmatch(w) for w in words):
         return _EXTRA
     if any(_SPECIAL_RE.fullmatch(w) for w in words):
         return _SPECIAL
     return _EPISODE
+
+
+def _in_extras_folder(path: str) -> bool:
+    """Whether a folder of `path` is an extras folder (release-picker's
+    is_extra_file). Only the folders: the package also takes "sample"
+    anywhere in the file name, an episode's own title included ("Show - 05
+    - Free Sample"), which the word rules above already handle."""
+    pure = PurePath(path)
+    if pure.parent == PurePath():
+        return False
+    return is_extra_file(pure.with_name("video.mkv").as_posix())
 
 
 def _natural_key(path: str) -> list[str | int]:

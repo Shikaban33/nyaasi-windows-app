@@ -6,15 +6,18 @@ description = "Windows desktop app for searching Nyaa.si and downloading torrent
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "libtorrent>=2.0.13",
-    "nyaapy>=0.7",
-    "pydantic>=2.13.4",
-    "pyside6>=6.11.1",
+    # 2.0.16 has no cp312 win_amd64 wheel (uv would build it from source); 2.1 changes disk I/O (.parts rule)
+    "libtorrent>=2.0.15,<2.0.16",
+    # Only the Qt modules the app uses (the pyside6 meta package adds WebEngine, Pdf...)
+    "pyside6-essentials>=6.12.1",
+    "pyside6-addons>=6.12.1",
     "python-vlc>=3.0.21203",
     # Versions from git tags (project-packages/versioning)
     "versioning @ https://github.com/Shikaban33/project-packages/releases/download/versioning-v0.1.1/versioning-0.1.1-py3-none-any.whl",
     # Release-name checks and batch episode order (project-packages/release-picker)
     "release-picker @ https://github.com/Shikaban33/project-packages/releases/download/release-picker-v0.2.0/release_picker-0.2.0-py3-none-any.whl",
+    # The streaming engine's sidecar torrentengine.exe (project-packages/torrent-engine)
+    "torrent-engine @ https://github.com/Shikaban33/project-packages/releases/download/torrent-engine-v0.3.0/torrent_engine-0.3.0-py3-none-win_amd64.whl ; sys_platform == 'win32'",
 ]
 
 [project.scripts]
@@ -22,14 +25,18 @@ nyaatorrent = "nyaatorrent.app:main"
 
 [dependency-groups]
 dev = [
-    "pillow>=12.2.0",
-    "pyinstaller>=6.20.0",
-    "ruff>=0.15.16",
+    "pillow>=13.0.0",
+    "pyinstaller>=6.22.3",
+    "ruff>=0.17.8",
 ]
 
 [build-system]
 requires = ["uv_build>=0.11.19,<0.12"]
 build-backend = "uv_build"
+
+[tool.uv]
+# Resolve only versions with a wheel for the platform the app ships on
+required-environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
 
 [tool.uv.build-backend]
 # Flat layout: the package lives at ./nyaatorrent instead of ./src/nyaatorrent

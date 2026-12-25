@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import libtorrent as lt
+from release_picker import info_hash_of
 
 # Resume data of unfinished downloads (one file per torrent), written when the
 # app closes: next time a download continues at once, without rechecking its
@@ -261,7 +262,7 @@ class TorrentService:
             deadline = time.monotonic() + timeout
             while pending and time.monotonic() < deadline:
                 wait_ms = max(1, int((deadline - time.monotonic()) * 1000))
-                if self._session.wait_for_alert(min(wait_ms, 500)) is None:
+                if not self._session.wait_for_alert(min(wait_ms, 500)):
                     continue
                 for alert in self._session.pop_alerts():
                     if isinstance(alert, lt.save_resume_data_alert):
@@ -313,9 +314,8 @@ class TorrentService:
         """The running download of `magnet`, to watch it while it downloads:
         (torrent id, handle, save folder), or None. Call give_back(torrent id)
         when done; until then a finished download stays in the session."""
-        try:
-            wanted = str(lt.parse_magnet_uri(magnet).info_hashes.v1)
-        except RuntimeError:
+        wanted = info_hash_of(magnet)
+        if not wanted:
             return None
         with self._lock:
             for entry in self._entries.values():

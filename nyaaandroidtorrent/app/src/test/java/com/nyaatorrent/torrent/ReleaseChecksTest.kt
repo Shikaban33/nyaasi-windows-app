@@ -199,6 +199,26 @@ class ReleaseChecksTest {
         assertTrue(releaseWarnings("[SubsPlease] Show - 05 (1080p)", "1.4 GiB", weakCaps, vlc = true).isEmpty)
     }
 
+    /** ReleaseFacts: one parse per result shared by the card and the warnings, same answers as parsing again. */
+    @Test
+    fun releaseFactsMatchParsingEachPartAlone() {
+        val name = "[Group] Show - 05 [1080p HEVC]"
+        val facts = releaseFacts(name, "20 MiB")
+        assertEquals(parseRelease(name), facts.info)
+        assertEquals(safetyCheck(name, "20 MiB"), facts.safety)
+        assertEquals(qualityChips(parseRelease(name)), facts.chips)
+        assertEquals(safetyBadges(safetyCheck(name, "20 MiB")), facts.badges)
+        assertTrue(facts.badges.any { it.danger })
+        // The facts overload answers as the name/size one does
+        for (caps in listOf(weakCaps, null)) {
+            assertEquals(
+                releaseWarnings(name, "20 MiB", caps, vlc = false),
+                releaseWarnings(facts, caps, vlc = false),
+            )
+        }
+        assertTrue(releaseWarnings(facts, caps = null, vlc = false, safetyAccepted = true).isEmpty)
+    }
+
     // ── Batch episode files ──────────────────────────────────────────────────
 
     private fun v(index: Int, path: String) = VideoFile(index, path, 300 * mib)

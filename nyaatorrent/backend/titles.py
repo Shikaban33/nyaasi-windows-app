@@ -12,6 +12,7 @@ Pure string work: no network, no Qt.
 from __future__ import annotations
 
 import difflib
+import functools
 import re
 import unicodedata
 from collections import Counter
@@ -275,6 +276,7 @@ def parse_release(release_name: str) -> Title:
     )
 
 
+@functools.lru_cache(maxsize=2048)
 def guess_title(release_name: str) -> str:
     """The show's name from a torrent name, with its season when the name has
     one past the first, so each season finds its own cover:
@@ -282,6 +284,8 @@ def guess_title(release_name: str) -> str:
     "[SubsPlease] Sousou no Frieren - 28 (1080p) [A1B2].mkv" -> "Sousou no Frieren"
     "[Erai-raws] Kusuriya no Hitorigoto 2nd Season - 05 [1080p]"
         -> "Kusuriya no Hitorigoto Season 2"
+
+    Cached: each card, its safety check and the "Best" sort all ask.
     """
     title = parse_release(release_name)
     text = title.base

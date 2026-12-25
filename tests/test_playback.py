@@ -12,7 +12,7 @@ resized and made fullscreen while playing; a slow torrent-like stream (GUI
 stays responsive, prebuffer gating, no stream calls after close); the real
 MainWindow watching a local batch and closing while playing; MainWindow
 streaming from a local seeder on libtorrent and on the Go engine sidecar
-(the real vendor/torrentengine exe, skipped when missing), whose process is
+(the torrent-engine package's exe, skipped when missing), whose process is
 gone once the window closed; MainWindow falling back to libtorrent when the
 sidecar exe isn't there.
 
@@ -409,7 +409,7 @@ class MainWindowTorrent(unittest.TestCase):
             from nyaatorrent.streaming.go_engine import engine_exe
 
             if engine_exe() is None:
-                self.skipTest("vendor/torrentengine/torrentengine.exe is missing")
+                self.skipTest("the torrent-engine package's exe is missing")
             # Through a tracker as well (the engine also takes the magnet's x.pe)
             tracker = LocalTracker([("127.0.0.1", self.seeder.port)])
             self.addCleanup(tracker.close)

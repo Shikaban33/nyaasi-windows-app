@@ -35,7 +35,12 @@ from PySide6.QtWidgets import (
 from nyaatorrent.backend import categories
 from nyaatorrent.backend.library import Library, is_finished
 from nyaatorrent.backend.models import SearchResult
-from nyaatorrent.backend.release_checks import safety_check, safety_reasons
+from nyaatorrent.backend.release_checks import (
+    best_order,
+    parse_nyaa_size,
+    safety_check,
+    safety_reasons,
+)
 from nyaatorrent.backend.search import SEARCH_FILTERS
 from nyaatorrent.backend.torrent_service import TorrentService
 from nyaatorrent.gui.easter_egg import EasterEggController
@@ -49,6 +54,7 @@ from nyaatorrent.gui.settings import (
     LIMIT_OPTIONS,
     READ_AHEAD_OPTIONS,
     SEARCH_HISTORY_LIMIT,
+    SORT_BEST,
     SORT_OPTIONS,
     SUBTITLE_LANGUAGE_OPTIONS,
     UI_SCALE_OPTIONS,
@@ -77,7 +83,6 @@ from nyaatorrent.gui.task_manager import TaskManager
 from nyaatorrent.gui.utils import (
     episode_label,
     format_time,
-    parse_size_mib,
     safe_int,
     truncate,
 )
@@ -148,7 +153,7 @@ SETTINGS_PAGE = 4
 PLAYER_PAGE = 5
 
 SORT_KEYS: dict[str, Callable[[SearchResult], float]] = {
-    "Size": lambda r: parse_size_mib(r.size),
+    "Size": lambda r: parse_nyaa_size(r.size),
     "Seeders": lambda r: safe_int(r.seeders),
     "Leechers": lambda r: safe_int(r.leechers),
 }
@@ -864,13 +869,13 @@ class MainWindow(QMainWindow):
 
     def _on_sort_change(self, text: str) -> None:
         self._save_setting("default_sort", text)
-        self._render_results()
+        self._reorder_results()
 
     def _toggle_sort_direction(self) -> None:
         self.sort_ascending = not self.sort_ascending
         self.sort_dir_btn.setText("▲" if self.sort_ascending else "▼")
         self._save_setting("sort_ascending", self.sort_ascending)
-        self._render_results()
+        self._reorder_results()
 
     def _on_max_concurrent_change(self, text: str) -> None:
         value = safe_int(text)
@@ -939,8 +944,29 @@ class MainWindow(QMainWindow):
             self._result_cards.append(card)
             self.results_layout.insertWidget(self.results_layout.count() - 1, card)
 
+    def _reorder_results(self) -> None:
+        """Put the shown cards in the current sort order. The cards are moved,
+        not rebuilt: their covers, open details and episode lists stay."""
+        cards = {id(card.result): card for card in self._result_cards}
+        results = self._last_results
+        if len(cards) != len(self._result_cards) or set(cards) != {
+            id(r) for r in results
+        }:
+            self._render_results()  # the cards don't match the results
+            return
+        order = [cards[id(r)] for r in self._sorted_results(results)]
+        for card in order:
+            self.results_layout.removeWidget(card)
+        for card in order:
+            self.results_layout.insertWidget(self.results_layout.count() - 1, card)
+        self._result_cards = order
+
     def _sorted_results(self, results: list[SearchResult]) -> list[SearchResult]:
-        key = SORT_KEYS.get(self.sort_box.currentText())
+        choice = self.sort_box.currentText()
+        if choice == SORT_BEST:  # best first; ▲ turns it around
+            ranked = best_order(results)
+            return ranked[::-1] if self.sort_ascending else ranked
+        key = SORT_KEYS.get(choice)
         if key is None:  # "Default": keep Nyaa's order
             return list(results)
         return sorted(results, key=key, reverse=not self.sort_ascending)

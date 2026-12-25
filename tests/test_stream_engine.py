@@ -9,7 +9,9 @@ Guards: the .parts / file_too_short 0-peers bug (picking the next episode
 while the piece it shares with the playing one is half-downloaded made
 libtorrent export it to the .parts file, fail with file_too_short and pause
 the torrent: "0 peers" forever); reads blocked forever after a switch or
-close; stale reads from old connections after seeks.
+close; stale reads from old connections after seeks; the session's info hash
+(release-picker's info_hash_of since 0.2.0) is the torrent's own for an
+upper-case hex magnet, and a link that is no magnet still raises RuntimeError.
 """
 
 import os
@@ -27,6 +29,31 @@ from helpers.seeder import LocalSeeder, leech_session, make_offline, wait_until
 
 from nyaatorrent.streaming.engine import StreamClosedError, StreamSession
 from nyaatorrent.streaming.server import StreamServer
+
+
+class MagnetForms(unittest.TestCase):
+    """The info hash comes from release-picker's info_hash_of (it was
+    libtorrent's): upper-case hex gives the torrent's own lower-case hash, and
+    a link that is no magnet still fails with RuntimeError, as it did."""
+
+    @helpers.slow
+    def test_upper_case_hex_magnet(self):
+        make_offline()
+        key = "0123456789abcdef0123456789abcdef01234567"
+        ses = leech_session()
+        out = helpers.fresh_dir("magnet_upper")
+        s = StreamSession(ses, f"magnet:?xt=urn:btih:{key.upper()}&dn=x", str(out))
+        self.addCleanup(s.close)
+        self.assertEqual(s.info_hash, key)
+        self.assertEqual(str(s.handle.info_hashes().v1), key)
+        self.assertFalse(s.has_metadata())
+
+    def test_not_a_magnet_raises_runtime_error(self):
+        out = helpers.fresh_dir("magnet_bad")
+        for link in ("", "not a magnet", "magnet:?xt=urn:btih:zz"):
+            with self.subTest(link=link):
+                with self.assertRaises(RuntimeError):
+                    StreamSession(None, link, str(out))
 
 
 class SeededStream(unittest.TestCase):

@@ -7,10 +7,12 @@ a different search.
 
 from __future__ import annotations
 
-import re
+import dataclasses
 import time
 from pathlib import Path
 from typing import Any
+
+from release_picker import info_hash_of
 
 from nyaatorrent.backend.models import SearchResult
 from nyaatorrent.backend.storage import read_json, write_json
@@ -18,16 +20,18 @@ from nyaatorrent.backend.storage import read_json, write_json
 FAVORITES_FILE = Path.home() / ".nyaatorrent_favorites.json"
 WATCH_HISTORY_FILE = Path.home() / ".nyaatorrent_watch_history.json"
 
+# Saved favorite keys that are SearchResult fields (others, like "added" or
+# keys from older versions, are skipped when loading)
+_RESULT_FIELDS = frozenset(f.name for f in dataclasses.fields(SearchResult))
+
 # An episode counts as finished when stopped this close to its end
 FINISHED_MARGIN_MS = 60_000
 
-_BTIH_RE = re.compile(r"xt=urn:btih:([0-9a-zA-Z]+)")
-
 
 def torrent_key(magnet: str) -> str:
-    """The torrent's info-hash from its magnet link (or the link itself)."""
-    match = _BTIH_RE.search(magnet)
-    return match.group(1).lower() if match else magnet
+    """The torrent's info-hash from its magnet link (release-picker's
+    info_hash_of), or the link itself."""
+    return info_hash_of(magnet) or magnet
 
 
 def is_finished(progress: dict[str, Any]) -> bool:
@@ -55,7 +59,7 @@ class Library:
 
     def add_favorite(self, result: SearchResult) -> None:
         self._favorites[torrent_key(result.magnet)] = {
-            **result.model_dump(),
+            **dataclasses.asdict(result),
             "added": time.time(),
         }
         write_json(FAVORITES_FILE, self._favorites)
@@ -73,10 +77,14 @@ class Library:
             return max(watched, data.get("added", 0))
 
         items = sorted(self._favorites.items(), key=recency, reverse=True)
-        return [
-            SearchResult(**{k: v for k, v in data.items() if k != "added"})
-            for _key, data in items
-        ]
+        results = []
+        for _key, data in items:
+            try:
+                fields = {k: v for k, v in data.items() if k in _RESULT_FIELDS}
+                results.append(SearchResult(**fields))
+            except TypeError:
+                continue  # a field missing (hand-edited file): skip, don't crash
+        return results
 
     # ── Watch progress ────────────────────────────────────────────────────────
 

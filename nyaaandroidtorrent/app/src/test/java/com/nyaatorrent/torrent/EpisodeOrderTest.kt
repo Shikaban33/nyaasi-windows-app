@@ -6,7 +6,7 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 /**
- * Episode order (sortEpisodes, used by StreamSession.videoFilesOf and goVideoFiles; see also
+ * Episode order (orderEpisodes, used by StreamSession.videoFilesOf and goVideoFiles; see also
  * ReleaseChecksTest), VideoFile names, Nyaa .torrent URLs.
  */
 class EpisodeOrderTest {
@@ -19,26 +19,26 @@ class EpisodeOrderTest {
             v(1, "Show/[G] Show - 01.mkv"),
             v(2, "show/[G] Show - 02.mkv"),
         )
-        assertEquals(listOf(1, 2, 0), sortEpisodes(files).map { it.index })
+        assertEquals(listOf(1, 2, 0), orderEpisodes(files).map { it.index })
     }
 
     @Test
     fun folderOrderComesFirst() {
         val files = listOf(v(0, "Show/S2/E01.mkv"), v(1, "Show/S1/E02.mkv"), v(2, "Show/S1/E01.mkv"))
-        assertEquals(listOf(2, 1, 0), sortEpisodes(files).map { it.index })
+        assertEquals(listOf(2, 1, 0), orderEpisodes(files).map { it.index })
     }
 
     /** Episode numbers sort as numbers (release-picker's fileEpisode), not as text: "2" before "10". */
     @Test
     fun unpaddedNumbersSortAsNumbers() {
         val files = listOf(v(0, "Show - 2.mkv"), v(1, "Show - 10.mkv"), v(2, "Show - 1.mkv"))
-        assertEquals(listOf(2, 0, 1), sortEpisodes(files).map { it.index })
+        assertEquals(listOf(2, 0, 1), orderEpisodes(files).map { it.index })
     }
 
     @Test
     fun sortIsStableForEqualPaths() {
         val files = listOf(v(5, "A.mkv"), v(3, "a.mkv"))
-        assertEquals(listOf(5, 3), sortEpisodes(files).map { it.index })
+        assertEquals(listOf(5, 3), orderEpisodes(files).map { it.index })
     }
 
     @Test

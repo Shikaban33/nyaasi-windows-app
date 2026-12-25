@@ -8,7 +8,7 @@ import org.junit.Test
 /**
  * The pure parts of GoStreamEngine.kt, the adapter onto the torrent-engine
  * library (the library's Go core has its own tests). No native code runs here:
- * GoStreamSession itself needs libgojni.so.
+ * GoStreamSession itself needs libgojni.so (the library's FileFilter is plain Kotlin).
  */
 class GoStreamEngineTest {
     private val mb = 1024L * 1024
@@ -35,18 +35,23 @@ class GoStreamEngineTest {
         assertEquals(5 * mb, goPrebufferBytes(5 * mb))
     }
 
+    /** The bitrate rule itself is the library's (TorrentStream.setReadAheadSeconds); the app sets its floor. */
     @Test
-    fun readAheadFollowsTheBitrateOnceTheDurationIsKnown() {
-        // Unknown duration: max(16 MB, 3 x prebuffer), as StreamSession
-        assertEquals(16 * mb, goReadAheadBytes(1000 * mb, 0, 60, 5 * mb))
-        assertEquals(30 * mb, goReadAheadBytes(1000 * mb, 0, 60, 10 * mb))
-        // 3600 MB over 1 h = 1 MB/s; 60 s ahead = 60 MB
-        assertEquals(60 * mb, goReadAheadBytes(3600 * mb, 3_600_000, 60, 5 * mb))
-        // Low bitrate: never under the floor; huge: capped
-        assertEquals(16 * mb, goReadAheadBytes(100 * mb, 3_600_000, 30, 2 * mb))
-        assertEquals(256 * mb, goReadAheadBytes(80_000 * mb, 3_600_000, 300, 5 * mb))
-        // A floor above the cap wins (a 100 MB prebuffer)
-        assertEquals(300 * mb, goReadAheadBytes(80_000 * mb, 3_600_000, 300, 100 * mb))
+    fun readAheadFloorIsSixteenMegabytesOrThreePrebuffers() {
+        assertEquals(16 * mb, goReadAheadFloor(0))
+        assertEquals(16 * mb, goReadAheadFloor(5 * mb))
+        assertEquals(30 * mb, goReadAheadFloor(10 * mb))
+        // Above the 256 MB cap: the floor wins (the library keeps min over max)
+        assertEquals(300 * mb, goReadAheadFloor(100 * mb))
+    }
+
+    @Test
+    fun streamFilesAreVideosByTheirLastExtension() {
+        assertTrue(STREAM_FILES.allows("Show/Show - 01.mkv"))
+        assertTrue(STREAM_FILES.allows("Show\\NCOP.MP4"))
+        assertFalse(STREAM_FILES.allows("Show/Show - 03.mkv.exe"))
+        assertFalse(STREAM_FILES.allows("Show/Subs/Show - 01.ass"))
+        assertFalse(STREAM_FILES.allows("Show/mkv"))
     }
 
     @Test

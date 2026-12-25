@@ -55,14 +55,6 @@ class TorrentEngine(context: Context) {
         manager.start(SessionParams(settings).apply { setPosixDiskIO() })
     }
 
-    /** Info hash (hex) of a magnet link, as libtorrent sees it. */
-    fun infoHash(magnet: String): String {
-        val ec = error_code()
-        val params = libtorrent.parse_magnet_uri(magnet, ec)
-        require(ec.value() == 0) { ec.message() }
-        return params.getInfo_hashes().get_best().to_hex()
-    }
-
     fun find(magnet: String): TorrentHandle? {
         ensureStarted()
         val ec = error_code()

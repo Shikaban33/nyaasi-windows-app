@@ -21,9 +21,6 @@ ICON_SOURCE = ASSETS / "anime_girl.png"  # used to regenerate icon.ico if missin
 ICON_SIZES = [(s, s) for s in (256, 128, 96, 64, 48, 32, 24, 16)]
 
 VLC_DIR = ROOT / "vendor" / "vlc"  # from scripts/fetch_vlc.py
-# The Go torrent engine that streams ("Watch"), built in the torrent-engine repo
-ENGINE_DIR = ROOT / "vendor" / "torrentengine"
-ENGINE_EXE = ENGINE_DIR / "torrentengine.exe"
 DIST = ROOT / "dist"
 BUILD = ROOT / "build"
 # The version baked into the exe, which can't ask git (see nyaatorrent/__init__.py)
@@ -81,25 +78,17 @@ def _build(version: str) -> None:
         # Third-party packages PyInstaller doesn't fully detect on its own
         "--hidden-import=libtorrent",
         "--hidden-import=vlc",
-        "--hidden-import=lxml",
-        "--hidden-import=urllib3",
-        "--hidden-import=pydantic",
-        "--collect-all=nyaapy",
-        "--collect-all=requests",
-        "--collect-binaries=PySide6",
-        "--collect-data=PySide6",
+        # The streaming engine: the package, its torrentengine.exe (unpacked to
+        # <_MEIPASS>/torrent_engine/bin/, where exe_path() looks) and its metadata
+        "--collect-all=torrent_engine",
+        # No --collect-all for PySide6: its hooks bundle just the imported Qt modules
+        # and their plugins (QtMultimedia brings plugins/multimedia, incl. the
+        # FFmpeg backend and its av*.dll), not every Qt DLL (WebEngine alone 200 MB)
         "--exclude-module=PySide6.scripts",
     ]
     if icon:
         args.append(f"--icon={icon}")
-    if ENGINE_EXE.is_file():
-        # Unpacked to <_MEIPASS>/torrentengine/, where go_engine looks first
-        args.append(f"--add-binary={ENGINE_EXE}{os.pathsep}torrentengine")
-    else:
-        print(
-            "vendor/torrentengine/torrentengine.exe not found: the exe streams "
-            "with libtorrent instead of the Go engine."
-        )
+    check_engine()
 
     print(f"Building {name}...")
     PyInstaller.__main__.run(args)
@@ -111,6 +100,20 @@ def _build(version: str) -> None:
         print(f"\nDone! Executable at: {exe}")
         print(f"Copied to stable name: {stable}")
         copy_vlc()
+
+
+def check_engine() -> None:
+    """Stop the build if the torrent-engine package (with its exe) is missing:
+    without it the exe would quietly stream with libtorrent."""
+    try:
+        import torrent_engine
+
+        exe = torrent_engine.exe_path()
+    except (ImportError, FileNotFoundError) as e:
+        raise SystemExit(
+            f"torrent-engine isn't installed ({e}); run `make sync`."
+        ) from e
+    print(f"Bundling torrent-engine {torrent_engine.__version__} ({exe})")
 
 
 def copy_vlc() -> None:

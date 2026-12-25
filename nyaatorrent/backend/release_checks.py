@@ -1,5 +1,5 @@
 """The app's glue onto the release-picker package (project-packages/release-picker):
-quality chips and safety warnings for search results.
+quality chips, safety warnings and the "Best" order of search results.
 
 The same rules as the Android app's ReleaseChecks.kt. Episode order in a batch
 stays in streaming/episodes.py. No decode check here: VLC decodes in software
@@ -9,20 +9,27 @@ whatever the GPU can't. Pure string work: no network, no Qt.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from release_picker import (
     MAX_NAME_CHARS,
     DolbyVision,
+    PickPrefs,
+    ReleaseCandidate,
     ReleaseInfo,
     Resolution,
     SizeVerdict,
+    info_hash_of,
+    rank_releases,
     size_verdict,
     suspicious_name,
 )
 from release_picker import parse as parse_name
 
+from nyaatorrent.backend.models import SearchResult
 from nyaatorrent.backend.titles import guess_title
 
 # ── Anime names ──────────────────────────────────────────────────────────────
@@ -69,10 +76,17 @@ def _anime_episodes(text: str, year: int | None) -> tuple[int, ...]:
     return ()
 
 
+# A search's names are read many times (chips, safety_check, the "Best" sort,
+# episode order): the answers are immutable, so they are cached
+_PARSE_CACHE_SIZE = 2048
+
+
+@functools.lru_cache(maxsize=_PARSE_CACHE_SIZE)
 def parse_release(name: str) -> ReleaseInfo:
     """The package's parser plus anime naming: "Show - 05", "Show S2 - 05",
     "[05]", underscores for spaces, "01 ~ 12" ranges and "Batch". The
-    package's answer stands where it names episodes ("S01E05", "E05")."""
+    package's answer stands where it names episodes ("S01E05", "E05").
+    Cached (ReleaseInfo is frozen)."""
     base = parse_name(name)
     text = name[:MAX_NAME_CHARS].replace("_", " ")
     batch = bool(_BATCH.search(text))
@@ -160,14 +174,23 @@ class SafetyCheck:
         )
 
 
+def _excused_title(name: str) -> str | None:
+    """The show's title guessed from a release name, to take out of it before
+    the red-flag word check (None when no title can be told apart)."""
+    title = guess_title(name)
+    return title if title and title != name else None
+
+
+@functools.lru_cache(maxsize=_PARSE_CACHE_SIZE)
 def safety_check(name: str, size_text: str) -> SafetyCheck:
     """A result's name and size (as Nyaa gives it) against an anime episode's
     runtime. The size is judged only for one episode or a counted range. The
     show's title is taken out of the name first, so a show called "Crack"
-    isn't flagged."""
+    isn't flagged. Cached: a card, the "Best" sort and the Watch/Download
+    confirmation all ask about the same results."""
     info = parse_release(name)
-    title = guess_title(name)
-    titles = [title] if title and title != name else []
+    title = _excused_title(name)
+    titles = [title] if title else []
     size = parse_nyaa_size(size_text)
     count = episodes_in_release(info)
     verdict = size_verdict(
@@ -222,3 +245,46 @@ def safety_reasons(check: SafetyCheck) -> list[str]:
             "poor, or it isn't what its name says."
         )
     return reasons
+
+
+# ── "Best" order ─────────────────────────────────────────────────────────────
+
+
+def best_order(results: Sequence[SearchResult]) -> list[SearchResult]:
+    """Search results best first (the "Best" sort), by release-picker's
+    rank_releases: 1080p first (then 720p, then higher, then lower), then
+    healthier swarms (more seeders). Releases the cards warn about (a
+    suspicious name, a too-small size) go after the rest. Nothing is left
+    out: results the package would drop (0 seeders while others have some)
+    follow, ranked the same way among themselves."""
+    candidates = [
+        ReleaseCandidate(
+            item=r,
+            name=r.name,
+            key=info_hash_of(r.magnet) or r.url or r.name,
+            magnet=r.magnet,
+            size_bytes=parse_nyaa_size(r.size),
+            seeders=max(0, r.seeders),
+            leechers=max(0, r.leechers),
+            trusted=r.trusted,
+        )
+        for r in results
+    ]
+    titles = {t for r in results if (t := _excused_title(r.name))}
+    prefs = PickPrefs(
+        preferred=Resolution.FHD,
+        hide_cam=False,  # a sort hides nothing
+        show_all=True,
+        runtime_min=ANIME_EPISODE_MINUTES,
+        titles=sorted(titles),
+    )
+    ranked = rank_releases(candidates, prefs, parser=parse_release)
+    picked = {id(c) for c in ranked}
+    left = [c for c in candidates if id(c) not in picked]
+    if left:  # all at 0 seeders: rank_releases keeps them all this time
+        ranked += rank_releases(left, prefs, parser=parse_release)
+    order = [c.item for c in ranked]
+    # The same flag as the card's warning badges, so a warned card never
+    # ranks above a clean one (stable: the package's order stays within)
+    flagged = {id(r): safety_check(r.name, r.size).flagged for r in results}
+    return sorted(order, key=lambda r: flagged[id(r)])

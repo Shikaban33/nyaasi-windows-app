@@ -27,7 +27,7 @@ The exe and the APKs of a release have the same version number. The APKs are sig
 
 ### Discover
 - **Home Page** — Side-scrolling rows of what's trending, airing this season and ongoing, with posters, next-episode countdowns and scores from [AniList](https://anilist.co). Click a show to search Nyaa for it.
-- **Search Nyaa.si** — Filter by category and subcategory, choose how many results to show and how to sort them (seeders, size...).
+- **Search Nyaa.si** — Filter by category and subcategory, choose how many results to show and how to sort them (Best, seeders, size...). "Best" puts 1080p and well-seeded releases first and flagged ones last.
 - **Anime Details** — Expand a result to see the show's cover, score, genres and synopsis.
 - **Search History** — Recent searches are saved locally and accessible via a dropdown.
 
@@ -122,7 +122,6 @@ make run          # or: uv run nyaatorrent
 | `make build` | Build the standalone executable with PyInstaller |
 | `make build_apk` | Build the Android release APKs |
 | `make version` | Show the version builds get (from git tags) |
-| `make engine` | Download the torrent engine into `vendor/torrentengine` (`make build` does it too) |
 | `make release` | Publish the GitHub release for the current tag (exe + APKs) |
 | `make fix` | Format and lint all code with ruff |
 | `make test` | Run the fast test suite (`make test_slow` adds the integration tests) |
@@ -142,9 +141,11 @@ The output will be in `dist/`:
 - `NyaaTorrent.exe` — Always a copy of the latest build, for shortcuts
 - `vlc/` — libVLC; keep it next to the exe
 
-The streaming engine `vendor/torrentengine/torrentengine.exe` is bundled into the exe. `make engine` (and `make build`, `make setup`) downloads it from the release of the `torrent-engine` package in [project-packages](https://github.com/Shikaban33/project-packages); the version is pinned in `scripts/fetch_engine.py`, and the Android app pins the same one in `nyaaandroidtorrent/gradle/libs.versions.toml`. Without the engine the exe streams with libtorrent.
+The app depends on `pyside6-essentials` and `pyside6-addons` rather than the `pyside6` meta package, and the build lets PyInstaller's PySide6 hooks pick the Qt modules it imports (Core, Gui, Widgets, Multimedia with its FFmpeg plugin). Qt WebEngine and the other unused modules stay out of the exe.
 
-Search results get quality chips (1080p, HEVC, 10-bit...) and warnings for releases that look fake (far too small for an episode) or suspicious (an .exe, a password in the name) from the `release-picker` package of project-packages, a Python dependency pinned in `pyproject.toml`; the Android app pins the same version. Watch and Download ask first on a flagged release.
+The streaming engine `torrentengine.exe` comes from the `torrent-engine` package of [project-packages](https://github.com/Shikaban33/project-packages): a Python dependency (the release wheel, pinned in `pyproject.toml`) that `make setup`/`make sync` installs, and that `make build` bundles into the exe. The Android app pins the same version in `nyaaandroidtorrent/gradle/libs.versions.toml`. `NYAATORRENT_ENGINE_EXE=<path>` runs another engine exe (e.g. an unreleased build); without the engine the app streams with libtorrent.
+
+Search results get quality chips (1080p, HEVC, 10-bit...) and warnings for releases that look fake (far too small for an episode) or suspicious (an .exe, a password in the name) from the `release-picker` package of project-packages, a Python dependency pinned in `pyproject.toml`; the Android app pins the same version. Watch and Download ask first on a flagged release. The "Best" sort is the package's `rank_releases`, and episode numbers, extras folders and info hashes come from the package too.
 
 ## Versions and Releases
 
@@ -207,11 +208,10 @@ nyaasi-windows-app/
 │       └── utils.py             # Formatting and parsing helpers
 ├── scripts/
 │   ├── build_exe.py             # PyInstaller build script
-│   ├── fetch_engine.py          # Downloads the torrent engine into vendor/torrentengine
 │   └── fetch_vlc.py             # Downloads libVLC into vendor/vlc
-├── tests/                       # unittest suites (see tests/README.md)
+├── tests/                       # unittest suites
 ├── nyaaandroidtorrent/          # The Android app (Kotlin/Compose)
-├── vendor/                      # libVLC and the torrent engine exe, bundled into the build
+├── vendor/                      # libVLC, shipped next to the build
 ├── docs/images/                 # Screenshots for README
 ├── Makefile                     # Common development tasks
 ├── pyproject.toml               # Dependencies, metadata and tool config

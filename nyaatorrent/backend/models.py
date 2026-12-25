@@ -1,7 +1,8 @@
-from pydantic import BaseModel
+from dataclasses import dataclass
 
 
-class SearchResult(BaseModel):
+@dataclass(slots=True)
+class SearchResult:
     """One torrent from a Nyaa.si search."""
 
     name: str

@@ -8,24 +8,31 @@ Guards:
   search" clearing emptied it before the search ran. Nyaa then listed all
   anime by seeders. Clearing only follows focus the user gives the box, after
   the page is open.
+
+These tests need the Home page, so setUp writes its own settings: a settings
+file left in the test HOME by an earlier module (test_playback's lite mode,
+which has no Home page) made the "start fresh" test fail in the slow suite.
 """
 
+import json
 import unittest
 from unittest import mock
 
-import helpers  # noqa: F401  (isolates HOME/TEMP)
+import helpers
 from helpers.qt import offscreen, pump, qt_app
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QFocusEvent
 from PySide6.QtWidgets import QApplication
 
-from nyaatorrent.gui import home_page
+from nyaatorrent.gui import home_page, settings
 from nyaatorrent.gui.main_window import HOME_PAGE, SEARCH_PAGE, MainWindow
 
 
 class SearchFromHome(unittest.TestCase):
     def setUp(self):
         qt_app()
+        helpers.check_isolated()
+        settings.SETTINGS_FILE.write_text(json.dumps({"lite_mode": False}))
         patch = mock.patch.object(home_page.HomePage, "load_once", lambda self: None)
         patch.start()
         self.addCleanup(patch.stop)

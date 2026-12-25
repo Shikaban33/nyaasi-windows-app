@@ -14,7 +14,8 @@ DOWNLOADS_FILE = Path.home() / ".nyaatorrent_downloads.json"
 SEARCH_HISTORY_LIMIT = 20
 
 # Choices offered in the UI
-SORT_OPTIONS = ["Default", "Size", "Seeders", "Leechers"]
+SORT_BEST = "Best"  # release-picker's ranking (backend.release_checks.best_order)
+SORT_OPTIONS = ["Default", SORT_BEST, "Size", "Seeders", "Leechers"]
 LIMIT_OPTIONS = ["10", "20", "50", "100"]
 CONCURRENT_DOWNLOAD_OPTIONS = list(range(1, 11))
 

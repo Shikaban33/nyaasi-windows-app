@@ -64,6 +64,8 @@ fun SearchScreen(vm: AppViewModel, actions: CardActions) {
     val state by vm.search.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
     val favorites by vm.favorites.collectAsStateWithLifecycle()
+    // One lookup per card instead of a scan of the favorites
+    val favoriteKeys = remember(favorites) { favorites.mapTo(HashSet()) { it.key } }
     vm.history.collectAsStateWithLifecycle() // refresh "last watched" lines
     var expanded by rememberSaveable { mutableStateOf<String?>(null) }
     val focus = LocalFocusManager.current
@@ -185,7 +187,7 @@ fun SearchScreen(vm: AppViewModel, actions: CardActions) {
                 result = result,
                 vm = vm,
                 actions = actions,
-                favorite = favorites.any { it.key == result.key },
+                favorite = result.key in favoriteKeys,
                 expanded = expanded == result.key + result.name,
                 onToggleExpanded = {
                     val id = result.key + result.name

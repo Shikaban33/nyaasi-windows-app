@@ -759,13 +759,16 @@ class StreamSession(
         const val METADATA_DIR = ".meta"
         private const val TAG = "StreamSession"
 
-        /** A torrent's video files: its episodes, in order ([sortEpisodes]). */
+        /**
+         * A torrent's video files: its episodes in playing order ([orderEpisodes], ReleaseChecks.kt).
+         * Only the list and its order: file priorities don't depend on it.
+         */
         fun videoFilesOf(info: TorrentInfo): List<VideoFile> {
             val files = info.files()
             return (0 until files.numFiles())
                 .filter { !files.padFileAt(it) && isVideoName(files.fileName(it)) }
                 .map { VideoFile(it, files.filePath(it), files.fileSize(it)) }
-                .let(::sortEpisodes)
+                .let(::orderEpisodes)
         }
         /** Files holding any byte of [pieces] (pad and empty files skipped). */
         fun filesTouching(info: TorrentInfo, pieces: Collection<Int>): Set<Int> {
@@ -801,13 +804,6 @@ class StreamSession(
 }
 
 // ── Pure planning helpers (unit-tested in StreamSessionPlanTest) ─────────────
-
-/**
- * Episodes in playing order ([orderEpisodes], ReleaseChecks.kt): samples and extras folders left
- * out, numbered episodes by season and number, then creditless OP/ED and other unnumbered files.
- * Only the list and its order: file priorities don't depend on it.
- */
-internal fun sortEpisodes(files: List<VideoFile>): List<VideoFile> = orderEpisodes(files)
 
 /** What [planPriorities] decided: per-file and per-piece priorities, the LOW files, and a probe piece. */
 internal class PriorityPlan<P>(

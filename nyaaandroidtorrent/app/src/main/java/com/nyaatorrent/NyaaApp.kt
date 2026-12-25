@@ -2,6 +2,11 @@ package com.nyaatorrent
 
 import android.app.Application
 import android.os.Build
+import coil3.ImageLoader
+import coil3.PlatformContext
+import coil3.SingletonImageLoader
+import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import com.nyaatorrent.data.Http
 import com.nyaatorrent.data.Library
 import com.nyaatorrent.data.SettingsStore
 import com.nyaatorrent.torrent.TorrentWarmer
@@ -62,9 +67,15 @@ class AppContainer(app: Application) {
     }
 }
 
-class NyaaApp : Application() {
+class NyaaApp : Application(), SingletonImageLoader.Factory {
     lateinit var container: AppContainer
         private set
+
+    /** Coil (covers) loads through the app's one OkHttp client: shared connection pool, DNS cache, User-Agent. */
+    override fun newImageLoader(context: PlatformContext): ImageLoader =
+        ImageLoader.Builder(context)
+            .components { add(OkHttpNetworkFetcherFactory(callFactory = { Http.client })) }
+            .build()
 
     override fun onCreate() {
         super.onCreate()

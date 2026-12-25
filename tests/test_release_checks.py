@@ -1,5 +1,6 @@
 """Quality chips and safety warnings on result cards (backend/release_checks.py,
-on the release-picker package).
+the app's glue onto the release-picker package; the package tests its own
+chip, size-verdict and ranking rules).
 
 Guards:
 - Anime names the package alone doesn't read: "Show - 05", "Show S2 - 05"
@@ -8,6 +9,12 @@ Guards:
 - A show whose title is a red-flag word ("Crack") isn't flagged.
 - A flagged release asks before Watch/Download, once a session; a clean one
   never asks (a stray modal would also hang the GUI tests).
+- The "Best" sort hides no result (the package drops 0-seeder releases when
+  others are seeded) and a warned card never ranks above a clean one.
+- Changing the sort moves the shown cards instead of rebuilding them (their
+  covers, open details and episode lists stay), and ▲ turns Best around.
+- Library keys of base32 magnets are the hex info hash, the same key as the
+  hex magnet of the same torrent.
 """
 
 import unittest
@@ -15,27 +22,29 @@ from unittest import mock
 
 import helpers  # noqa: F401  (isolates HOME/TEMP)
 from helpers.qt import offscreen, qt_app
-from PySide6.QtWidgets import QLabel, QMessageBox, QWidget
-from release_picker import Resolution, SizeVerdict
+from PySide6.QtWidgets import QComboBox, QLabel, QMessageBox, QVBoxLayout, QWidget
+from release_picker import SizeVerdict
 
+from nyaatorrent.backend.library import torrent_key
 from nyaatorrent.backend.models import SearchResult
 from nyaatorrent.backend.release_checks import (
-    episodes_in_release,
+    best_order,
     parse_nyaa_size,
     parse_release,
-    quality_chips,
-    safety_badges,
     safety_check,
     safety_reasons,
 )
 from nyaatorrent.gui.main_window import MainWindow
+from nyaatorrent.gui.settings import SORT_BEST, SORT_OPTIONS
 from nyaatorrent.gui.widgets import ResultCard
 
 EPISODE = "[SubsPlease] Sousou no Frieren - 05 (1080p) [A1B2C3D4].mkv"
+ANY = object()  # not checked
 
 
 class Parsing(unittest.TestCase):
-    def test_anime_episode_forms(self):
+    def test_anime_names(self):
+        # name: (episodes, season, is_pack)
         cases = {
             EPISODE: ((5,), None, False),
             "[Group] Show - 05v2 [720p]": ((5,), None, False),
@@ -45,80 +54,55 @@ class Parsing(unittest.TestCase):
             "[Group] Show [01-24][BD]": (tuple(range(1, 25)), None, True),
             "[Group]_Show_-_07_[480p]": ((7,), None, False),
             "Show S01E05 1080p WEB": ((5,), 1, False),
+            "Show Movie - 2019 (2019) [1080p]": ((), ANY, ANY),  # a year
+            "[Group] Show Batch [1080p]": (ANY, ANY, True),
         }
-        for name, (episodes, season, pack) in cases.items():
+        for name, expected in cases.items():
             with self.subTest(name):
                 info = parse_release(name)
-                self.assertEqual(info.episodes, episodes)
-                self.assertEqual(info.season, season)
-                self.assertEqual(info.is_pack, pack)
-
-    def test_a_year_is_not_an_episode(self):
-        self.assertEqual(parse_release("Show Movie - 2019 (2019) [1080p]").episodes, ())
-
-    def test_batch_word_makes_a_pack_of_unknown_size(self):
-        info = parse_release("[Group] Show Batch [1080p]")
-        self.assertTrue(info.is_pack)
-        self.assertIsNone(episodes_in_release(info))
-        self.assertIsNone(episodes_in_release(parse_release("[G] Show - 03 Batch")))
-        self.assertEqual(episodes_in_release(parse_release(EPISODE)), 1)
+                for want, got in zip(
+                    expected, (info.episodes, info.season, info.is_pack), strict=True
+                ):
+                    if want is not ANY:
+                        self.assertEqual(got, want)
 
     def test_nyaa_sizes(self):
-        self.assertEqual(parse_nyaa_size("1.5 GiB"), round(1.5 * 1024**3))
-        self.assertEqual(parse_nyaa_size("350 MiB"), 350 * 1024**2)
-        self.assertEqual(parse_nyaa_size("512 Bytes"), 512)
-        self.assertEqual(parse_nyaa_size(""), 0)
-        self.assertEqual(parse_nyaa_size("big"), 0)
-
-
-class Chips(unittest.TestCase):
-    def test_only_what_the_name_says(self):
-        info = parse_release("[G] Show - 01 [BD 1080p HEVC 10bit FLAC]")
-        self.assertEqual(quality_chips(info), ["1080p", "HEVC", "10-bit", "FLAC"])
-        self.assertEqual(quality_chips(parse_release("[G] Show - 01")), [])
+        for text, size in (
+            ("1.5 GiB", round(1.5 * 1024**3)),
+            ("350 MiB", 350 * 1024**2),
+            ("512 Bytes", 512),
+            ("", 0),
+            ("big", 0),
+        ):
+            with self.subTest(text):
+                self.assertEqual(parse_nyaa_size(text), size)
 
 
 class Safety(unittest.TestCase):
-    def test_a_normal_episode_is_fine(self):
-        check = safety_check(EPISODE, "1.4 GiB")
-        self.assertIs(check.size, SizeVerdict.OK)
-        self.assertFalse(check.flagged)
-        self.assertEqual(safety_badges(check), [])
-        self.assertEqual(safety_reasons(check), [])
+    def test_size_is_judged_per_episode(self):
+        fake = safety_check(EPISODE, "40 MiB")
+        self.assertTrue(fake.flagged)
+        self.assertIn("About 40 MB per episode", safety_reasons(fake)[0])
+        rng = safety_check("[G] Show - 01 ~ 12 [1080p]", "12 GiB")
+        self.assertEqual(rng.bytes_per_episode, 1024**3)
+        self.assertIs(rng.size, SizeVerdict.OK)
+        batch = safety_check("[G] Show Batch [1080p]", "100 MiB")  # count unknown
+        self.assertIs(batch.size, SizeVerdict.UNKNOWN)
+        self.assertFalse(batch.flagged)
 
-    def test_a_tiny_episode_is_likely_fake(self):
-        check = safety_check(EPISODE, "40 MiB")
-        self.assertIs(check.size, SizeVerdict.FAKE)
-        self.assertIs(check.resolution, Resolution.FHD)
-        self.assertTrue(check.flagged)
-        self.assertEqual(safety_badges(check), [("Likely fake: too small", True)])
-        self.assertIn("About 40 MB per episode", safety_reasons(check)[0])
-
-    def test_size_is_judged_per_episode_of_a_range(self):
-        name = "[G] Show - 01 ~ 12 [1080p]"
-        self.assertEqual(safety_check(name, "12 GiB").bytes_per_episode, 1024**3)
-        self.assertIs(safety_check(name, "12 GiB").size, SizeVerdict.OK)
-
-    def test_unknown_episode_count_is_not_judged(self):
-        check = safety_check("[G] Show Batch [1080p]", "100 MiB")
-        self.assertIs(check.size, SizeVerdict.UNKNOWN)
-        self.assertFalse(check.flagged)
-
-    def test_red_flag_words(self):
-        check = safety_check("[G] Show - 03 [720p] password.rar.exe", "300 MiB")
-        self.assertTrue(check.suspicious_name)
-        self.assertEqual(safety_badges(check)[0], ("Suspicious name", True))
-
-    def test_a_show_named_crack_is_not_flagged(self):
-        self.assertFalse(
-            safety_check("[Asw] Crack Show - 03 [1080p]", "1.2 GiB").suspicious_name
-        )
+    def test_red_flag_words_but_not_a_show_named_crack(self):
+        bad = safety_check("[G] Show - 03 [720p] password.rar.exe", "300 MiB")
+        self.assertTrue(bad.suspicious_name)
+        self.assertTrue(bad.flagged)
+        crack = safety_check("[Asw] Crack Show - 03 [1080p]", "1.2 GiB")
+        self.assertFalse(crack.suspicious_name)
 
 
-def _result(name: str, size: str) -> SearchResult:
+def _result(name: str, size: str, seeders: int = 5, n: int = 10) -> SearchResult:
+    magnet = f"magnet:?xt=urn:btih:{f'{n:x}' * 40}"
     return SearchResult(
-        name=name, category="Anime", size=size, seeders=5, leechers=1,
-        date="", magnet=f"magnet:?xt=urn:btih:{'a' * 40}", download_url="", url="",
+        name=name, category="Anime", size=size, seeders=seeders, leechers=1,
+        date="", magnet=magnet, download_url="", url="",
     )  # fmt: skip
 
 
@@ -138,10 +122,8 @@ class Card(unittest.TestCase):
         self.assertIn("1080p", texts)
         self.assertIn("HEVC", texts)
         self.assertIn("⚠ Likely fake: too small", texts)
-
-    def test_clean_card_has_no_warning(self):
-        texts = self._texts(_result(EPISODE, "1.4 GiB"))
-        self.assertFalse([t for t in texts if t.startswith("⚠")])
+        clean = self._texts(_result(EPISODE, "1.4 GiB"))
+        self.assertFalse([t for t in clean if t.startswith("⚠")])
 
 
 class Confirm(unittest.TestCase):
@@ -160,13 +142,12 @@ class Confirm(unittest.TestCase):
         with mock.patch.object(QMessageBox, "exec", side_effect=AssertionError):
             self.assertTrue(self._ask(EPISODE, "1.4 GiB"))
 
-    def test_cancel_stops_and_asks_again(self):
-        with mock.patch.object(QMessageBox, "exec") as exec_:
+    def test_cancel_asks_again_anyway_is_remembered(self):
+        with mock.patch.object(QMessageBox, "exec") as exec_:  # closed: cancel
             self.assertFalse(self._ask(EPISODE, "40 MiB"))
             self.assertFalse(self._ask(EPISODE, "40 MiB"))
         self.assertEqual(exec_.call_count, 2)
 
-    def test_anyway_is_remembered_for_the_session(self):
         def press_anyway(box):
             go = next(b for b in box.buttons() if b.text() == "Watch anyway")
             go.click()
@@ -175,6 +156,75 @@ class Confirm(unittest.TestCase):
             self.assertTrue(self._ask(EPISODE, "40 MiB"))
         with mock.patch.object(QMessageBox, "exec", side_effect=AssertionError):
             self.assertTrue(self._ask(EPISODE, "40 MiB"))
+
+
+def _results():
+    """Results in Nyaa's order: (results, the fake one, the 0-seeder one)."""
+    fhd = _result("[G] Show - 05 (1080p).mkv", "1.4 GiB", seeders=50, n=1)
+    hd = _result("[G] Show - 05 (720p).mkv", "700 MiB", seeders=200, n=2)
+    fake = _result("[F] Show - 05 (1080p).mkv", "20 MiB", seeders=900, n=4)
+    dead = _result("[D] Show - 05 (1080p).mkv", "1.3 GiB", seeders=0, n=5)
+    return [dead, fake, hd, fhd], fake, dead
+
+
+class BestSort(unittest.TestCase):
+    def test_flagged_last_nothing_hidden(self):
+        results, fake, dead = _results()
+        best = best_order(results)
+        self.assertCountEqual(best, results)  # the 0-seeder one too
+        self.assertIs(best[-1], fake)
+        all_dead = [_result(EPISODE, "1.4 GiB", seeders=0, n=i) for i in (1, 2)]
+        self.assertCountEqual(best_order(all_dead), all_dead)
+
+    def test_sort_change_moves_the_shown_cards(self):
+        """MainWindow._reorder_results on a stand-in window with real cards."""
+        qt_app()
+        window = QWidget()
+        self.addCleanup(window.deleteLater)
+        window.sort_box = QComboBox(window)
+        window.sort_box.addItems(SORT_OPTIONS)
+        window.sort_ascending = False
+        window.results_layout = layout = QVBoxLayout(window)
+        layout.addStretch()
+        window._sorted_results = lambda r: MainWindow._sorted_results(window, r)
+        window._render_results = mock.Mock()
+        results, _fake, _dead = _results()
+        window._last_results = results
+        window._result_cards = []
+        for result in results:
+            card = ResultCard(
+                result, True, lambda *a: None, lambda *a: None, lambda c: None
+            )
+            window._result_cards.append(card)
+            layout.insertWidget(layout.count() - 1, card)
+        cards = set(window._result_cards)
+
+        def shown():
+            widgets = [layout.itemAt(i).widget() for i in range(layout.count() - 1)]
+            self.assertEqual(widgets, window._result_cards)
+            return [card.result for card in widgets]
+
+        window.sort_box.setCurrentText(SORT_BEST)
+        MainWindow._reorder_results(window)
+        self.assertEqual(shown(), best_order(results))
+        window.sort_ascending = True  # ▲ turns Best around
+        MainWindow._reorder_results(window)
+        self.assertEqual(shown(), best_order(results)[::-1])
+        self.assertEqual(set(window._result_cards), cards)
+        window._render_results.assert_not_called()
+
+
+class TorrentKey(unittest.TestCase):
+    def test_hex_and_base32_magnets_share_a_key(self):
+        hex_hash = "0123456789abcdef0123456789abcdef01234567"
+        b32 = "AERUKZ4JVPG66AJDIVTYTK6N54ASGRLH"  # the same 20 bytes
+        for magnet, key in (
+            (f"magnet:?xt=urn:btih:{hex_hash.upper()}", hex_hash),
+            (f"magnet:?xt=urn:btih:{b32}&dn=x", hex_hash),
+            ("not a magnet", "not a magnet"),
+        ):
+            with self.subTest(magnet):
+                self.assertEqual(torrent_key(magnet), key)
 
 
 if __name__ == "__main__":

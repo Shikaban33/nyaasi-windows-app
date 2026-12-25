@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePath
 
 import libtorrent as lt
+from release_picker import info_hash_of
 
 from nyaatorrent.backend.torrent_service import EXTRA_TRACKERS
 
@@ -207,7 +208,7 @@ class StreamSession:
         deadlines are set), it isn't removed on close, and on_close is called
         instead."""
         os.makedirs(save_dir, exist_ok=True)
-        self.info_hash = str(lt.parse_magnet_uri(magnet).info_hashes.v1)
+        self.info_hash = info_hash_of(magnet) or ""
         if handle is None or not handle.is_valid():
             wait_until_removed(self.info_hash)  # before the cached metadata check
         params = stream_params(magnet, save_dir)

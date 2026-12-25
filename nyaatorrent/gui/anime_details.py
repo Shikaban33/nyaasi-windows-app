@@ -4,6 +4,9 @@ cover itself)."""
 
 from __future__ import annotations
 
+import hashlib
+from collections import OrderedDict
+
 from PySide6.QtCore import QObject, QRectF, QRunnable, Qt, QThreadPool, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
@@ -76,13 +79,47 @@ def _short(text: str, limit: int = SYNOPSIS_MAX_CHARS) -> str:
     return cut.rstrip(",.;:") + "…"
 
 
+COVER_CACHE_SIZE = 256  # finished covers kept in memory (a card's is ~50 KB)
+
+# (image hash, width, height, radius) -> rounded cover, or None if the bytes
+# aren't an image. GUI thread only, like every QPixmap.
+_rounded_covers: OrderedDict[tuple[bytes, int, int, int], QPixmap | None] = (
+    OrderedDict()
+)
+
+
 def rounded_cover(
     data: bytes, width: int = COVER_W, height: int = COVER_H, radius: int = COVER_RADIUS
 ) -> QPixmap | None:
     """The image cropped to width x height with rounded corners (None if the
-    data isn't an image)."""
+    data isn't an image).
+
+    Remembered (the last COVER_CACHE_SIZE): a search often shows dozens of
+    releases of one show, and decoding and rounding its cover once per card
+    stalled the GUI thread. The pixmap is shared, so callers must not paint
+    on it. Call it on the GUI thread only.
+    """
+    if not data:
+        return None
+    key = (hashlib.blake2b(data, digest_size=16).digest(), width, height, radius)
+    if key in _rounded_covers:
+        _rounded_covers.move_to_end(key)
+        return _rounded_covers[key]
+    pixmap = _draw_rounded(data, width, height, radius)
+    _rounded_covers[key] = pixmap
+    while len(_rounded_covers) > COVER_CACHE_SIZE:
+        _rounded_covers.popitem(last=False)
+    return pixmap
+
+
+def clear_cover_cache() -> None:
+    """Forget the finished covers (tests)."""
+    _rounded_covers.clear()
+
+
+def _draw_rounded(data: bytes, width: int, height: int, radius: int) -> QPixmap | None:
     source = QPixmap()
-    if not data or not source.loadFromData(data):
+    if not source.loadFromData(data):
         return None
     scale = 2  # sharp on high-DPI screens
     w, h = width * scale, height * scale

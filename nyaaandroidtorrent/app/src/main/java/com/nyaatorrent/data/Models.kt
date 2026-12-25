@@ -1,5 +1,6 @@
 package com.nyaatorrent.data
 
+import io.github.shikaban33.releasepicker.infoHashOf
 import kotlinx.serialization.Serializable
 
 /** One torrent from a Nyaa.si search. */
@@ -17,7 +18,11 @@ data class SearchResult(
     val trusted: Boolean = false,
     val remake: Boolean = false,
 ) {
-    val key: String get() = torrentKey(magnet)
+    /**
+     * [torrentKey] of the magnet, worked out once: lists read it for every card on every
+     * recomposition (item keys, favorites, expanded state). Delegated: never serialized.
+     */
+    val key: String by lazy { torrentKey(magnet) }
 }
 
 /** Nyaa.si categories and subcategories (id 0 = all of them). */
@@ -78,16 +83,20 @@ enum class SearchFilter(val label: String, val param: Int) {
 }
 
 private val BTIH = Regex("urn:btih:([^&]+)", RegexOption.IGNORE_CASE)
-/** A v1 (hex or base32) or v2 info hash: safe to use in file names. */
-private val INFO_HASH = Regex("[0-9a-f]{40}|[0-9a-f]{64}|[a-z2-7]{32}")
+/** A v2 info hash (64 hex): safe to use in file names. */
+private val V2_INFO_HASH = Regex("[0-9a-f]{64}")
 
 /**
- * The info hash of a magnet link, lowercased: identifies a torrent everywhere.
- * Used in file names, so anything else (a malformed link) becomes a hash of it.
+ * The info hash of a magnet link: identifies a torrent everywhere. A v1 hash is
+ * release-picker's [infoHashOf] (lower-case 40-hex, a base32 one converted), the
+ * form libtorrent and the torrent-engine name the torrent by (its `<infohash>.go`
+ * cache folder, its saved metadata). Used in file names, so anything else (a
+ * malformed link) becomes a hash of it.
  */
 fun torrentKey(magnet: String): String {
+    infoHashOf(magnet)?.let { return it }
     val hash = BTIH.find(magnet)?.groupValues?.get(1)?.lowercase()
-    if (hash != null && INFO_HASH.matches(hash)) return hash
+    if (hash != null && V2_INFO_HASH.matches(hash)) return hash
     val digest = java.security.MessageDigest.getInstance("SHA-1").digest(magnet.toByteArray())
     return digest.joinToString("") { "%02x".format(it) }
 }

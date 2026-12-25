@@ -160,7 +160,9 @@ _cover_pool: QThreadPool | None = None
 def _covers() -> QThreadPool:
     """One cover lookup at a time: a search shows many cards, often of the
     same show (answered from the cache after the first), and AniList only
-    allows so many requests a minute."""
+    allows so many requests a minute. Cards of one show don't need a shared
+    job: anime_info already answers them from memory after the first, and
+    rounded_cover decodes the image once."""
     global _cover_pool
     if _cover_pool is None:
         _cover_pool = QThreadPool()
@@ -454,6 +456,7 @@ class ResultCard(QFrame):
     def _show_cover(self, request_id: int, data: bytes) -> None:
         if request_id != self._cover_request:
             return  # an older lookup finishing late
+        # Cards of the same show share one decoded cover (see rounded_cover)
         pixmap = rounded_cover(data, THUMB_W, THUMB_H, THUMB_RADIUS)
         if pixmap is not None:
             self.thumb.setPixmap(pixmap)

@@ -278,11 +278,40 @@ fun releaseWarnings(
     vlc: Boolean,
     safetyAccepted: Boolean = false,
     decodeAccepted: Boolean = false,
+): ReleaseWarnings = releaseWarnings(releaseFacts(name, sizeText), caps, vlc, safetyAccepted, decodeAccepted)
+
+/** As above, from a result's [facts] worked out earlier (no parsing again). */
+fun releaseWarnings(
+    facts: ReleaseFacts,
+    caps: DeviceCaps?,
+    vlc: Boolean,
+    safetyAccepted: Boolean = false,
+    decodeAccepted: Boolean = false,
 ): ReleaseWarnings {
-    val info = parseRelease(name)
-    val safety = if (safetyAccepted) emptyList() else safetyReasons(safetyCheck(name, sizeText, info))
-    val decode = if (caps == null || decodeAccepted) null else undecodableReason(info, caps)?.let { decodeWarning(it, vlc) }
+    val safety = if (safetyAccepted) emptyList() else safetyReasons(facts.safety)
+    val decode = if (caps == null || decodeAccepted) null else undecodableReason(facts.info, caps)?.let { decodeWarning(it, vlc) }
     return ReleaseWarnings(safety, decode)
+}
+
+// ── Once per result ──────────────────────────────────────────────────────────
+
+/**
+ * What one search result's name and size say, worked out once ([releaseFacts]): the parse, the
+ * safety check, and what the result card shows of them. Parsing is regex-heavy, so the card,
+ * the Watch / Download warnings and the list all share this instead of parsing again.
+ */
+class ReleaseFacts(val info: ReleaseInfo, val safety: SafetyCheck) {
+    /** The card's quality chips ([qualityChips]). */
+    val chips: List<String> = qualityChips(info)
+
+    /** The card's warning badges ([safetyBadges]). */
+    val badges: List<SafetyBadge> = safetyBadges(safety)
+}
+
+/** [ReleaseFacts] of a result named [name], [sizeText] as Nyaa gives it. Pure; any thread. */
+fun releaseFacts(name: String, sizeText: String): ReleaseFacts {
+    val info = parseRelease(name)
+    return ReleaseFacts(info, safetyCheck(name, sizeText, info))
 }
 
 // ── Batch episode files ──────────────────────────────────────────────────────

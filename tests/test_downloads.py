@@ -8,7 +8,7 @@ holds the extra job "queued" (also one resumed while all slots are taken); a
 download added paused never connects; a disk error ends the job with an error
 instead of hanging; watching a running download (borrow + shared
 StreamSession) leaves its file priorities alone and the torrent stays until
-the stream closes.
+the stream closes; borrow() answers None for a link that is no magnet.
 """
 
 import unittest
@@ -177,6 +177,8 @@ class WatchRunningDownload(unittest.TestCase):
         borrowed = jobs.svc.borrow(seeder.magnet)
         self.assertIsNotNone(borrowed)
         tid, handle, folder = borrowed
+        for link in ("", "not a magnet"):  # no magnet: no download, no error
+            self.assertIsNone(jobs.svc.borrow(link), link)
         s = StreamSession(
             jobs.svc.session,
             seeder.magnet,

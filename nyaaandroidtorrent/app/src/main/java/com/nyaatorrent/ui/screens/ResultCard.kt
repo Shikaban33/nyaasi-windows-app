@@ -74,10 +74,6 @@ import com.nyaatorrent.ui.DetailsState
 import com.nyaatorrent.ui.EpisodesState
 import com.nyaatorrent.torrent.ReleaseWarnings
 import com.nyaatorrent.torrent.VideoFile
-import com.nyaatorrent.torrent.parseRelease
-import com.nyaatorrent.torrent.qualityChips
-import com.nyaatorrent.torrent.safetyBadges
-import com.nyaatorrent.torrent.safetyCheck
 import com.nyaatorrent.ui.components.Badge
 import com.nyaatorrent.ui.components.ButtonKind
 import com.nyaatorrent.ui.components.Chip
@@ -117,10 +113,9 @@ fun ResultCard(
     val watchButton = watchFocus ?: ownWatchFocus
     var episodesOpen by remember(result.key) { mutableStateOf(false) }
     val lite = vm.settings.collectAsStateWithLifecycle().value.liteMode
-    // What the name says (release-picker, torrent/ReleaseChecks.kt): quality chips and safety badges
-    val release = remember(result.name) { parseRelease(result.name) }
-    val chips = remember(release) { qualityChips(release) }
-    val warningBadges = remember(result.name, result.size) { safetyBadges(safetyCheck(result.name, result.size, release)) }
+    // What the name says (release-picker, torrent/ReleaseChecks.kt): quality chips and safety
+    // badges, parsed once per result (search results already off the main thread)
+    val facts = remember(result.name, result.size) { vm.releaseFacts(result) }
     // Watch / Download on a flagged release (or one this device can't decode in hardware) ask first
     var confirm by remember(result.key) { mutableStateOf<PendingConfirm?>(null) }
     fun guarded(forWatch: Boolean, action: () -> Unit) {
@@ -165,17 +160,17 @@ fun ResultCard(
                     }
                     Spacer(Modifier.height(8.dp))
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        for (badge in warningBadges) Badge(badge.text, if (badge.danger) p.error else p.warn)
+                        for (badge in facts.badges) Badge(badge.text, if (badge.danger) p.error else p.warn)
                         Badge(result.size, p.primary)
                         Badge("${result.seeders} seeders", p.ok)
                         Badge("${result.leechers} leechers", p.warn)
                         if (result.trusted) Badge("Trusted", p.ok)
                         if (result.date.isNotEmpty()) Badge(result.date, p.muted)
                     }
-                    if (chips.isNotEmpty()) {
+                    if (facts.chips.isNotEmpty()) {
                         Spacer(Modifier.height(6.dp))
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            for (chip in chips) Chip(chip)
+                            for (chip in facts.chips) Chip(chip)
                         }
                     }
                     if (info.isNotEmpty()) {
@@ -268,7 +263,9 @@ private fun EpisodeList(result: SearchResult, vm: AppViewModel, onPlay: (VideoFi
     val p = LocalPalette.current
     val state by remember(result.key) { vm.episodesFor(result) }.collectAsStateWithLifecycle()
     val history by vm.history.collectAsStateWithLifecycle()
+    // Episode path -> its saved progress (most recent first in the history), for the rows below
     val progress = history[result.key].orEmpty()
+    val progressByPath = remember(progress) { progress.reversed().associateBy { it.episodePath } }
     Column(Modifier.padding(top = 12.dp)) {
         HorizontalDivider(color = p.edge)
         Spacer(Modifier.height(10.dp))
@@ -290,7 +287,7 @@ private fun EpisodeList(result: SearchResult, vm: AppViewModel, onPlay: (VideoFi
                     Hint("${s.episodes.size} episodes", Modifier.padding(bottom = 4.dp))
                     val last = progress.firstOrNull()?.episodePath
                     for (episode in s.episodes) {
-                        val saved = progress.firstOrNull { it.episodePath == episode.path }
+                        val saved = progressByPath[episode.path]
                         val status = when {
                             saved == null -> ""
                             saved.isFinished -> "Watched"
@@ -354,7 +351,7 @@ private fun EpisodeRow(episode: VideoFile, status: String, watched: Boolean, cur
         )
         Spacer(Modifier.width(10.dp))
         Text(
-            episodeLabel(episode.name), color = if (watched) p.muted else p.text, fontSize = 13.sp,
+            remember(episode.name) { episodeLabel(episode.name) }, color = if (watched) p.muted else p.text, fontSize = 13.sp,
             maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
         )
         if (status.isNotEmpty()) {

@@ -3,7 +3,6 @@ package com.nyaatorrent.torrent
 import android.util.Log
 import com.nyaatorrent.data.EXTRA_TRACKERS
 import com.nyaatorrent.data.VIDEO_EXTENSIONS
-import com.nyaatorrent.data.isVideoName
 import com.nyaatorrent.data.torrentKey
 import io.github.shikaban33.torrentengine.FileFilter
 import io.github.shikaban33.torrentengine.Preload
@@ -28,7 +27,7 @@ import io.github.shikaban33.torrentengine.TorrentSource as GoSource
  * - a torrent's data is one sparse blob `<cacheDir>/<infohash>.go/data`: no
  *   file of the torrent exists on disk under its own name, so there is no
  *   ".parts" file (the libtorrent ".parts" rule only applies to downloads);
- * - only video files ([VIDEO_EXTENSIONS]) are ever fetched: enforced again in Go.
+ * - only video files ([STREAM_FILES], i.e. [VIDEO_EXTENSIONS]) are ever fetched: enforced again in Go.
  *
  * The Go core (and its native library) starts with the first [open], not with
  * the app. Downloads stay on libtorrent ([TorrentEngine]); watching one goes
@@ -53,7 +52,7 @@ class GoStreamEngine(
                 cacheDir = cacheDir,
                 stateDir = stateDir,
                 // Videos only: nothing else of a torrent is ever downloaded
-                fileFilter = FileFilter.extensions(VIDEO_EXTENSIONS),
+                fileFilter = STREAM_FILES,
                 // The streams of the library's own HTTP server (VLC) read ahead this much;
                 // ExoPlayer's reader follows the bitrate once the duration is known
                 readAheadBytes = goEngineReadAheadBytes(readAheadSeconds()),
@@ -159,14 +158,15 @@ class GoStreamSession internal constructor(
             // Throws TorrentEngineException (an IOException): shown on the player's error
             // card. Nothing is cancelled before it opened: a failed open leaves the
             // playing episode its start preload and the next one its prefetch
-            val r = torrent.openStream(video.index, goReadAheadBytes(video.size, 0, readAheadSeconds, prebuffer))
+            // The floor until the player knows the duration (setDuration)
+            val r = torrent.openStream(video.index, goReadAheadFloor(prebuffer))
             start?.cancel()
             start = null
             // The next episode's background preload becomes the real thing
             prefetches.remove(video.index)?.cancel()
             val (resumeAt, resumeBytes) = goResumeRange(video.size, startFraction, prebuffer)
             start = runCatching {
-                torrent.preload(video.index, prebuffer, GO_TAIL_BYTES, resumeAt, resumeBytes, background = false)
+                torrent.preload(video.index, prebuffer, GoSession.DEFAULT_TAIL_BYTES, resumeAt, resumeBytes, background = false)
             }.onFailure { Log.w(GO_LOG_TAG, "Stream $key: preload failed", it) }.getOrNull()
             // File and reader in one step, then the old reader goes: a read on it
             // carries on with the new one (same file) or ends "Episode changed"
@@ -186,7 +186,7 @@ class GoStreamSession internal constructor(
         synchronized(lock) {
             if (closed || video.index == file?.index || prefetches.containsKey(video.index)) return
             prefetches[video.index] = runCatching {
-                torrent.preload(video.index, prebuffer, GO_TAIL_BYTES, 0, 0, background = true)
+                torrent.preload(video.index, prebuffer, GoSession.DEFAULT_TAIL_BYTES, 0, 0, background = true)
             }.onFailure { Log.w(GO_LOG_TAG, "Stream $key: preloading file ${video.index} failed", it) }.getOrNull()
         }
     }
@@ -202,7 +202,10 @@ class GoStreamSession internal constructor(
             if (closed) return
             val s = selected ?: return
             if (!goDurationApplies(video.index, s.file.index)) return
-            s.reader.setReadAhead(goReadAheadBytes(s.file.size, durationMs, readAheadSeconds, prebuffer))
+            // The library's bitrate rule: readAheadSeconds of video at size / duration, within floor..cap
+            s.reader.setReadAheadSeconds(
+                readAheadSeconds, durationMs, minBytes = goReadAheadFloor(prebuffer), maxBytes = GO_MAX_READ_AHEAD,
+            )
         }
     }
 
@@ -339,9 +342,6 @@ private const val GO_LOG_TAG = "GoStreamEngine"
 
 private const val MB = 1024L * 1024
 
-/** Players read the end of a file first (MKV cues, MP4 index): as StreamSession.TAIL_SIZE. */
-internal const val GO_TAIL_BYTES = 4 * MB
-
 /** Read-ahead bounds: at least this much after the playing position... */
 internal const val GO_MIN_READ_AHEAD = 16 * MB
 
@@ -351,21 +351,22 @@ internal const val GO_MAX_READ_AHEAD = 256 * MB
 /** The buffer setting as bytes fetched before playback (at least 1 MB, as StreamSession). */
 internal fun goPrebufferBytes(setting: Long): Long = maxOf(MB, setting)
 
+/**
+ * The files a stream may fetch, list and serve: videos ([VIDEO_EXTENSIONS]), by the library's own
+ * rule (only the last extension counts, so "x.mkv.exe" is no video). The engine is created with it.
+ */
+internal val STREAM_FILES: FileFilter = FileFilter.extensions(VIDEO_EXTENSIONS)
+
 /** Playable video files in episode order: no other files, no empty ones (the library won't serve those). */
 internal fun goVideoFiles(files: List<VideoFile>): List<VideoFile> =
-    sortEpisodes(files.filter { it.size > 0 && isVideoName(it.name) })
+    orderEpisodes(files.filter { it.size > 0 && STREAM_FILES.allows(it.path) })
 
 /**
- * Bytes kept downloading after the playing position: [seconds] of video once
- * the duration is known (bitrate = size / duration), never under
- * max(16 MB, 3 x the prebuffer) as in StreamSession, at most 256 MB.
+ * The least read-ahead after the playing position: max(16 MB, 3 x the prebuffer), as in
+ * StreamSession. Before the duration is known it is the read-ahead; after, the library
+ * follows the bitrate ([TorrentStream.setReadAheadSeconds]) within this and 256 MB.
  */
-internal fun goReadAheadBytes(fileSize: Long, durationMs: Long, seconds: Int, prebufferBytes: Long): Long {
-    val floor = maxOf(GO_MIN_READ_AHEAD, 3 * prebufferBytes)
-    if (durationMs <= 0 || fileSize <= 0 || seconds <= 0) return floor
-    val bytesPerSecond = fileSize * 1000.0 / durationMs
-    return (bytesPerSecond * seconds).toLong().coerceIn(floor, maxOf(floor, GO_MAX_READ_AHEAD))
-}
+internal fun goReadAheadFloor(prebufferBytes: Long): Long = maxOf(GO_MIN_READ_AHEAD, 3 * prebufferBytes)
 
 /**
  * The library's default read-ahead (its HTTP server's streams, i.e. VLC),

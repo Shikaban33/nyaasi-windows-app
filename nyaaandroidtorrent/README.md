@@ -10,7 +10,7 @@ Built with Kotlin 2.5, Jetpack Compose, Media3 (ExoPlayer), libVLC, the
 `release-picker` package (release names: quality, safety, episode files, device
 decoders) and libtorrent4j (the same libtorrent engine as the desktop app, for
 downloads), on
-Android Gradle Plugin 9.5 and Gradle 9.6, targeting Android 17 (API 37). It
+Android Gradle Plugin 9.5 and Gradle 9.9, targeting Android 17 (API 37). It
 runs on Android 8.0 and newer.
 
 ## Build the APK
@@ -143,6 +143,13 @@ Streams (`app/src/main/java/com/nyaatorrent/torrent`) go through the shared
   10-bit HEVC on a phone without Main10), the app says so: with VLC it plays in
   software but may stutter or drain the battery; Android's player may not play
   it at all. "Watch anyway" is remembered for that release until the app closes.
+- **Torrent keys:** a magnet's info hash is the package's `infoHashOf`
+  (lower-case hex, base32 converted), the name libtorrent and the torrent-engine
+  give the torrent.
+
+Each result's name is parsed once (`ReleaseFacts`, worked out off the main thread
+when the search results arrive) and shared by the card and the Watch / Download
+warnings.
 
 ## Notes
 

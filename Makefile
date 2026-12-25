@@ -1,11 +1,10 @@
-.PHONY: help setup run run_ui sync engine build build_apk version release fix clean test test_slow
+.PHONY: help setup run run_ui sync build build_apk version release fix clean test test_slow
 
 help:
 	@echo "Available commands:"
 	@echo "  make setup   - First-time setup: installs Python (if needed) and all dependencies"
 	@echo "  make run     - Launch the app"
 	@echo "  make sync    - Update dependencies after pulling new changes"
-	@echo "  make engine  - Download the torrent engine (project-packages) into vendor/"
 	@echo "  make build   - Build the standalone .exe into dist/"
 	@echo "  make build_apk - Build the Android release APKs (signed with the release key)"
 	@echo "  make version - Show the version builds get (from git tags vX.Y.Z)"
@@ -22,7 +21,6 @@ setup:
 		echo "More info: https://docs.astral.sh/uv/getting-started/installation/" && \
 		exit 1)
 	uv sync
-	uv run --no-sync python scripts/fetch_engine.py
 	@echo ""
 	@echo "Setup complete! Start the app with: make run"
 
@@ -34,10 +32,7 @@ run_ui: run
 sync:
 	uv sync
 
-engine:
-	uv run --no-sync python scripts/fetch_engine.py
-
-build: engine
+build:
 	uv run python scripts/build_exe.py
 
 build_apk:

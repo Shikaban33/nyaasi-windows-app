@@ -77,10 +77,27 @@ class ModelsTest {
     @Test
     fun torrentKeyIsTheLowercasedInfoHash() {
         assertEquals(hex, torrentKey("magnet:?xt=urn:btih:${hex.uppercase()}&dn=Show"))
-        val base32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
-        assertEquals(base32.lowercase(), torrentKey("magnet:?xt=urn:btih:$base32"))
         val v2 = "0123456789abcdef".repeat(4)
         assertEquals(v2, torrentKey("magnet:?xt=urn:btih:$v2"))
+    }
+
+    @Test
+    fun base32MagnetGetsTheSameKeyAsItsHexForm() {
+        // release-picker's infoHashOf: the key libtorrent and the torrent-engine use (cache folder, metadata)
+        val base32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+        val asHex = "00443214c74254b635cf84653a56d7c675be77df"
+        assertEquals(asHex, torrentKey("magnet:?xt=urn:btih:$base32&dn=Show"))
+        assertEquals(asHex, torrentKey("magnet:?xt=urn:btih:$asHex"))
+    }
+
+    @Test
+    fun searchResultKeyIsWorkedOutOnceAndNotSerialized() {
+        val result = SearchResult(name = "n", magnet = "magnet:?xt=urn:btih:$hex")
+        assertEquals(hex, result.key)
+        assertTrue(result.key === result.key)
+        val json = kotlinx.serialization.json.Json.encodeToString(SearchResult.serializer(), result)
+        assertFalse("\"key\"" in json)
+        assertEquals(result, kotlinx.serialization.json.Json.decodeFromString(SearchResult.serializer(), json))
     }
 
     @Test

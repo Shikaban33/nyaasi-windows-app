@@ -3,10 +3,11 @@
 Fast tests run a fake engine (helpers/fake_engine.py: the wire protocol of
 torrent-engine's PROTOCOL.md, serving files from a local folder) as a real
 subprocess, or a stub. The slow tests at the end run the real
-vendor/torrentengine/torrentengine.exe (skipped when it's missing) against a
+exe of the torrent-engine package (skipped when it isn't installed) against a
 LocalSeeder found through a LocalTracker, bound to 127.0.0.1.
 
-Guards: finding the exe (dev, env override, opt-out); a lazy start, the
+Guards: finding the exe (the torrent-engine package's, env override,
+opt-out, None without the package or its exe); a lazy start, the
 handshake, a restart after the engine died (its handles are gone: streams
 open again and set up their file again) and shutdown, also when the app's
 stdin pipe closes; GoStreamSession as a drop-in for StreamSession (video
@@ -46,7 +47,9 @@ hand-over) is on its way stays in the engine's closing_cache_entries(), which
 MainWindow's cache trimming keeps, until that late close is done, and then a
 prune runs; select(), set_duration() and prebuffer_status() make no engine
 request on the calling (GUI) thread, and PlayerView switches episodes without
-waiting for the status thread's lock or engine requests.
+waiting for the status thread's lock or engine requests; an upper-case hex
+magnet is the same torrent and cache entry (release-picker's info_hash_of),
+and a link that is no magnet is refused without an engine request.
 """
 
 import json
@@ -56,6 +59,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import urllib.request
 from pathlib import Path
@@ -135,20 +139,42 @@ class FakeEngineCase(unittest.TestCase):
 
 class Discovery(unittest.TestCase):
     def test_env_override_and_opt_out(self):
-        exe = Path(tempfile.mkdtemp(dir=helpers.TEMP)) / "engine.exe"
+        folder = Path(tempfile.mkdtemp(dir=helpers.TEMP))
+        exe = folder / "engine.exe"
         exe.write_bytes(b"")
-        with mock.patch.dict(os.environ, {"NYAATORRENT_ENGINE_EXE": str(exe)}):
+        with mock.patch.dict(os.environ, {go_engine.ENGINE_EXE_ENV: str(exe)}):
             self.assertEqual(go_engine.engine_exe(), exe)
             os.environ[go_engine.ENGINE_CHOICE_ENV] = "libtorrent"
             self.assertIsNone(go_engine.engine_exe())
+        missing = folder / "nope.exe"  # a missing override doesn't fall back
+        with mock.patch.dict(os.environ, {go_engine.ENGINE_EXE_ENV: str(missing)}):
+            self.assertIsNone(go_engine.engine_exe())
 
-    def test_dev_and_bundled_locations(self):
-        paths = go_engine._candidate_paths()
-        repo = Path(__file__).resolve().parents[1]
-        self.assertIn(repo / "vendor" / "torrentengine" / go_engine.EXE_NAME, paths)
-        with mock.patch.object(sys, "_MEIPASS", str(repo / "x"), create=True):
-            bundled = go_engine._candidate_paths()[0]
-        self.assertEqual(bundled, repo / "x" / "torrentengine" / go_engine.EXE_NAME)
+    def test_the_torrent_engine_package_exe(self):
+        exe = Path(tempfile.mkdtemp(dir=helpers.TEMP)) / "torrentengine.exe"
+        exe.write_bytes(b"")
+
+        def no_exe():
+            raise FileNotFoundError("no exe")
+
+        # (sys.modules entry, expected): None makes `import torrent_engine` fail
+        cases = [
+            (types.SimpleNamespace(exe_path=lambda: exe), exe),
+            (None, None),  # no package: libtorrent
+            (types.SimpleNamespace(exe_path=no_exe), None),
+        ]
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in (go_engine.ENGINE_EXE_ENV, go_engine.ENGINE_CHOICE_ENV)
+        }
+        for package, expected in cases:
+            with (
+                self.subTest(expected=expected, package=package),
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.dict(sys.modules, {"torrent_engine": package}),
+            ):
+                self.assertEqual(go_engine.engine_exe(), expected)
 
 
 class Process(FakeEngineCase):
@@ -398,6 +424,25 @@ class Session(FakeEngineCase):
             if not c[2]["background"]
         ]
         self.assertEqual(len(urgent), 1, urgent)
+
+
+class MagnetForms(FakeEngineCase):
+    """The info hash comes from release-picker's info_hash_of: an upper-case
+    hex magnet is the same torrent (same cache entry), and a link that is no
+    magnet is refused before the engine is asked."""
+
+    def test_upper_case_hex_and_not_a_magnet(self):
+        save_metadata(self.cache, self.info)
+        self.magnet = f"magnet:?xt=urn:btih:{self.key.upper()}&dn=Show"
+        s = self.session()
+        self.assertEqual(s.info_hash, self.key)
+        self.assertEqual(s.cache_entry(), f"{self.key}.go")
+        self.assertEqual(len(s.video_files()), 3)
+        opens = len(calls(self.engine, "POST", "/open"))
+        for link in ("", "not a magnet", "magnet:?xt=urn:btih:zz", "magnet:?dn=x"):
+            with self.subTest(link=link), self.assertRaises(go_engine.EngineError):
+                GoStreamSession(self.engine, link, self.cache)
+        self.assertEqual(len(calls(self.engine, "POST", "/open")), opens)
 
 
 class Opening(FakeEngineCase):
@@ -1224,7 +1269,7 @@ class PlayerWithGoStream(unittest.TestCase):
 def real_engine(cache: Path) -> EngineProcess:
     exe = go_engine.engine_exe()
     if exe is None:
-        raise unittest.SkipTest("vendor/torrentengine/torrentengine.exe is missing")
+        raise unittest.SkipTest("the torrent-engine package (its exe) isn't installed")
     # Bound to 127.0.0.1: nothing leaves the machine (DHT bootstrap fails)
     return EngineProcess(
         cache,

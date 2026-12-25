@@ -12,6 +12,7 @@ import com.nyaatorrent.data.HomeSection
 import com.nyaatorrent.data.NyaaClient
 import com.nyaatorrent.data.SearchResult
 import com.nyaatorrent.data.guessTitle
+import com.nyaatorrent.data.torrentKey
 import com.nyaatorrent.player.DeviceDecoders
 import com.nyaatorrent.player.LocalSource
 import com.nyaatorrent.player.PlaybackSource
@@ -19,11 +20,13 @@ import com.nyaatorrent.player.PlayerController
 import com.nyaatorrent.player.TorrentSource
 import com.nyaatorrent.torrent.DownloadItem
 import com.nyaatorrent.torrent.EpisodeList
+import com.nyaatorrent.torrent.ReleaseFacts
 import com.nyaatorrent.torrent.ReleaseWarnings
 import com.nyaatorrent.torrent.StreamCache
 import com.nyaatorrent.torrent.StreamSession
 import com.nyaatorrent.torrent.StreamingSession
 import com.nyaatorrent.torrent.VideoFile
+import com.nyaatorrent.torrent.releaseFacts as parseReleaseFacts
 import com.nyaatorrent.torrent.releaseWarnings as checkRelease
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -35,6 +38,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 
 enum class Page(val label: String) { HOME("Home"), SEARCH("Search"), FAVORITES("Favorites"), DOWNLOADS("Downloads"), SETTINGS("Settings") }
 
@@ -160,6 +164,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         searchJob = viewModelScope.launch {
             _search.value = try {
                 val results = NyaaClient.search(query, s.category, s.subcategory, s.filter, s.sort)
+                // Parse every name now, off the main thread: the cards then only read the facts
+                withContext(Dispatchers.Default) { results.forEach { releaseFacts(it) } }
                 _search.value.copy(loading = false, results = results, searched = true)
             } catch (e: IOException) {
                 _search.value.copy(loading = false, error = "Search failed: ${e.message}", searched = true)
@@ -230,7 +236,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // ── Release warnings (safety, device decoders) ───────────────────────────
+    // ── Release facts and warnings (safety, device decoders) ─────────────────
+
+    /** [ReleaseFacts] by name and size: each result's name is parsed once (see [releaseFacts]). */
+    private val facts = ConcurrentHashMap<String, ReleaseFacts>()
+
+    /**
+     * What [result]'s name and size say (quality chips, safety badges, the parse), worked out
+     * once per result. Search results are done off the main thread as they arrive; a card
+     * (e.g. a favorite) asking first works it out then. Any thread.
+     */
+    fun releaseFacts(result: SearchResult): ReleaseFacts {
+        // Many searches in one session: start over rather than grow without end
+        if (facts.size > MAX_RELEASE_FACTS) facts.clear()
+        return facts.getOrPut(result.name + '\u0000' + result.size) { parseReleaseFacts(result.name, result.size) }
+    }
 
     /** Releases whose safety warning the user answered "anyway" to, this session (info hashes). */
     private val safetyAccepted = mutableSetOf<String>()
@@ -247,8 +267,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * warnings and, for Watch, whether this device decodes it in hardware. Empty: no question.
      */
     fun releaseWarnings(result: SearchResult, forWatch: Boolean): ReleaseWarnings = checkRelease(
-        name = result.name,
-        sizeText = result.size,
+        facts = releaseFacts(result),
         caps = if (forWatch) DeviceDecoders.caps else null,
         vlc = settings.value.playerEngine == ENGINE_VLC,
         safetyAccepted = result.key in safetyAccepted,
@@ -349,11 +368,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     private var startGeneration = 0
 
-    /** Stream a search result (or the running download of it). */
     /** The search result last opened in the player: TV focus returns to it afterwards. */
     var lastWatchedResult: String? = null
         private set
 
+    /** Stream a search result (or the running download of it). */
     fun watch(result: SearchResult) {
         lastWatchedResult = result.key + result.name
         watchMagnet(result.magnet, result.name, result = result)
@@ -369,13 +388,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun watchMagnet(magnet: String, title: String, episodePath: String? = null, result: SearchResult? = null) {
         val current = _player.value
-        if (current != null && current.playsTorrent(com.nyaatorrent.data.torrentKey(magnet))) {
+        if (current != null && current.playsTorrent(torrentKey(magnet))) {
             // Already streaming it: switch episodes instead of starting over
             // (re-adding a torrent that's still being removed leaves it without peers)
             current.playEpisode(episodePath)
             return
         }
-        val startKey = com.nyaatorrent.data.torrentKey(magnet)
+        val startKey = torrentKey(magnet)
         // A second tap while the first is still starting (fetching the .torrent can
         // take seconds): both streams would share one libtorrent torrent, and the
         // first player, closed when the second opens, would remove it under the second
@@ -401,7 +420,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // its torrent in the engine with nobody to close it
                 withContext(Dispatchers.IO + NonCancellable) {
                     val s = settings.value
-                    val key = com.nyaatorrent.data.torrentKey(magnet)
+                    val key = torrentKey(magnet)
                     // Marked watched first: a download finishing right now must not
                     // leave the session between handing out its torrent and the mark
                     container.downloads.setWatched(key, true)
@@ -498,5 +517,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() {
         closePlayer()
         super.onCleared()
+    }
+
+    private companion object {
+        /** Release facts kept before the cache starts over (a search lists up to 75 results). */
+        const val MAX_RELEASE_FACTS = 2_000
     }
 }

@@ -1,9 +1,10 @@
 """Streaming through the shared Go torrent engine, run as a sidecar process.
 
-The engine (`torrentengine.exe`, see its PROTOCOL.md) runs next to the app and
-is driven over a loopback HTTP API. It serves each video file as an HTTP URL
-with Range support, so the player reads straight from it. Downloads stay on
-libtorrent (backend.torrent_service); only "Watch" uses the engine.
+The engine (`torrentengine.exe` from the torrent-engine package, see its
+PROTOCOL.md) runs next to the app and is driven over a loopback HTTP API. It
+serves each video file as an HTTP URL with Range support, so the player reads
+straight from it. Downloads stay on libtorrent (backend.torrent_service); only
+"Watch" uses the engine.
 
 - EngineProcess starts the exe on first use, reads its handshake, restarts it
   if it died, and shuts it down with the app. Its stdin is a pipe, so it can't
@@ -34,6 +35,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePath
 from urllib.parse import parse_qs, quote, urlparse
 
+from release_picker import info_hash_of
+
 from nyaatorrent.streaming import engine as lt_engine
 from nyaatorrent.streaming.engine import (
     METADATA_DIR_NAME,
@@ -45,8 +48,8 @@ from nyaatorrent.streaming.engine import (
     VideoFile,
 )
 
-EXE_NAME = "torrentengine.exe" if sys.platform == "win32" else "torrentengine"
-ENGINE_DIR_NAME = "torrentengine"  # vendor/torrentengine, and in the build
+# Path of an engine exe to use instead of the torrent-engine package's
+ENGINE_EXE_ENV = "NYAATORRENT_ENGINE_EXE"
 # Set to "libtorrent" to stream with the old libtorrent engine
 ENGINE_CHOICE_ENV = "NYAATORRENT_STREAM_ENGINE"
 STATE_DIR = Path.home() / ".nyaatorrent_engine"  # DHT nodes, the engine's log
@@ -89,25 +92,30 @@ class EngineRestartingError(EngineUnavailableError):
 # ── Finding the exe ───────────────────────────────────────────────────────────
 
 
-def _candidate_paths() -> list[Path]:
-    """Where the engine may be: bundled (PyInstaller unpacks it to _MEIPASS),
-    next to the exe, or vendor/ when running from source (as vlc_backend)."""
-    here = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
-    paths = [
-        here / ENGINE_DIR_NAME / EXE_NAME,
-        Path(sys.executable).parent / ENGINE_DIR_NAME / EXE_NAME,
-        Path(__file__).resolve().parents[2] / "vendor" / ENGINE_DIR_NAME / EXE_NAME,
-    ]
-    if custom := os.environ.get("NYAATORRENT_ENGINE_EXE"):
-        paths.insert(0, Path(custom))
-    return paths
+def _package_exe() -> Path | None:
+    """The exe bundled in the torrent-engine package (project-packages), or
+    None if the package or its exe isn't installed. Imported lazily: the app
+    streams with libtorrent without it. In the built exe, build_exe.py collects
+    the package with its exe, so this works there too."""
+    try:
+        import torrent_engine
+    except ImportError:
+        return None
+    try:
+        return torrent_engine.exe_path()
+    except FileNotFoundError:
+        return None
 
 
 def engine_exe() -> Path | None:
-    """The engine's executable, or None if it isn't there (or turned off)."""
+    """The engine's executable, or None if it isn't there (or turned off).
+    NYAATORRENT_ENGINE_EXE picks another exe (e.g. an unreleased build)."""
     if os.environ.get(ENGINE_CHOICE_ENV, "").lower() == "libtorrent":
         return None
-    return next((p for p in _candidate_paths() if p.is_file()), None)
+    if custom := os.environ.get(ENGINE_EXE_ENV):
+        exe = Path(custom)
+        return exe if exe.is_file() else None
+    return _package_exe()
 
 
 def cache_entry_name(info_hash: str) -> str:
@@ -590,12 +598,10 @@ class GoStreamSession:
         torrent_url: str | None = None,
         warm: WarmHandle | None = None,
     ) -> None:
-        from nyaatorrent.streaming.episodes import info_hash  # (imports this)
-
         self._engine = engine
         self._magnet = magnet
         self._cache_dir = Path(cache_dir or engine.data_dir)
-        self.info_hash = info_hash(magnet)
+        self.info_hash = info_hash_of(magnet) or ""
         if not self.info_hash:
             raise EngineError("Not a valid magnet link")
         self._prebuffer = max(lt_engine.MB, prebuffer)

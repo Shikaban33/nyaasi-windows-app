@@ -82,7 +82,7 @@ android {
         compose = true
     }
     lint {
-        // Media3's @UnstableApi is opted into project-wide above
+        // Media3's @UnstableApi (a lint check, not a Kotlin opt-in): allowed project-wide
         disable += "UnsafeOptInUsageError"
     }
     packaging {
@@ -110,9 +110,9 @@ dependencies {
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)
     implementation(libs.compose.ui.graphics)
-    implementation(libs.compose.ui.tooling.preview)
     implementation(libs.compose.material3)
     implementation(libs.compose.material.icons)
+    // Debug builds only: Android Studio's Layout Inspector (the app has no @Preview, so no ui-tooling-preview)
     debugImplementation(libs.compose.ui.tooling)
 
     implementation(libs.media3.exoplayer)
@@ -140,6 +140,6 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.android)
 
-    // JVM unit tests only (no device, no native libraries): see TESTING.md
+    // JVM unit tests only (no device, no native libraries)
     testImplementation(libs.junit)
 }
