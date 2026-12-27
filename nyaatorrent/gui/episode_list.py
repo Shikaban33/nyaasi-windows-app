@@ -13,7 +13,9 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
+    QWidget,
 )
 
 from nyaatorrent.backend.library import is_finished, torrent_key
@@ -24,6 +26,12 @@ from nyaatorrent.streaming.engine import VideoFile
 from nyaatorrent.streaming.episodes import list_episodes
 
 ROW_HEIGHT = 34
+ROW_SPACING = 2
+ROW_STEP = ROW_HEIGHT + ROW_SPACING
+# A long batch (300+ episodes) scrolls inside the card instead of making the
+# card thousands of pixels tall; the half row hints that there is more
+MAX_VISIBLE_ROWS = 10
+CONTEXT_ROWS = 2  # episodes shown above the current one when the list opens
 
 # Torrent key -> episodes, so reopening a list (or the same torrent in another
 # search) doesn't ask Nyaa again
@@ -107,9 +115,23 @@ class EpisodeList(QFrame):
         status.addWidget(self.retry_btn)
         layout.addLayout(status)
 
-        self.rows = QVBoxLayout()
-        self.rows.setSpacing(2)
-        layout.addLayout(self.rows)
+        self.scroll = QScrollArea()
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.hide()  # until the episodes are in
+        content = QWidget()
+        self.rows = QVBoxLayout(content)
+        self.rows.setContentsMargins(0, 0, 0, 0)
+        self.rows.setSpacing(ROW_SPACING)
+        self.scroll.setWidget(content)
+        layout.addWidget(self.scroll)
+        # Row of the current episode (playing or last watched), or None. The
+        # scroll range only exists once Qt has laid the rows out, so the
+        # scroll to it waits for the range (no timer that could outlive us)
+        self._current_row: int | None = None
+        self._scroll_pending = False
+        self.scroll.verticalScrollBar().rangeChanged.connect(self._apply_scroll)
 
         if self._key in _cache:
             self._show(_cache[self._key])
@@ -154,8 +176,36 @@ class EpisodeList(QFrame):
             )
             return
         self.status_label.setText(f"{len(episodes)} episodes")
-        for episode in episodes:
+        saved = self._progress
+        for i, episode in enumerate(episodes):
             self.rows.addWidget(self._row(episode))
+            if saved and saved["episode"] == episode.path:
+                self._current_row = i
+        shown = min(len(episodes), MAX_VISIBLE_ROWS)
+        height = shown * ROW_STEP - ROW_SPACING
+        if len(episodes) > MAX_VISIBLE_ROWS:
+            height += ROW_HEIGHT // 2
+        self.scroll.setFixedHeight(height)
+        self.scroll.show()
+        self.scroll_to_current()
+
+    def scroll_to_current(self) -> None:
+        """Scroll so the current episode shows near the top, a couple of
+        episodes above it: in a long batch, episode 233 shouldn't mean
+        scrolling down from episode 1. Called again when the list reopens."""
+        if self._current_row is None:
+            return
+        self._scroll_pending = True
+        self._apply_scroll()
+
+    def _apply_scroll(self, *_range: int) -> None:
+        if not self._scroll_pending or self._current_row is None:
+            return
+        bar = self.scroll.verticalScrollBar()
+        target = max(0, self._current_row - CONTEXT_ROWS) * ROW_STEP
+        bar.setValue(target)
+        if bar.value() == min(target, bar.maximum()) and bar.maximum() > 0:
+            self._scroll_pending = False  # done (else: wait for the layout)
 
     def _row(self, episode: VideoFile) -> QPushButton:
         saved = self._progress

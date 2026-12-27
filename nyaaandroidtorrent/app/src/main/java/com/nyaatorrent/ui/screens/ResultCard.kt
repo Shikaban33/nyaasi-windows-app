@@ -19,9 +19,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -87,6 +91,8 @@ import com.nyaatorrent.ui.theme.LocalPalette
 
 private const val EXPAND_MS = 380
 private val HeaderShape = RoundedCornerShape(12.dp)
+private val EpisodeListMaxHeight = 420.dp // about 10 rows; longer lists scroll
+private const val EPISODE_CONTEXT_ROWS = 2 // episodes shown above the current one
 
 /**
  * One torrent on a glass card. Tapping the card (or OK on its title with a TV
@@ -283,19 +289,33 @@ private fun EpisodeList(result: SearchResult, vm: AppViewModel, onPlay: (VideoFi
             is EpisodesState.Loaded -> when (s.episodes.size) {
                 0 -> Hint("There are no video files in this torrent.")
                 1 -> Hint("Just one video in this torrent: press Watch to play it.")
-                else -> Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Hint("${s.episodes.size} episodes", Modifier.padding(bottom = 4.dp))
+                else -> Column {
+                    Hint("${s.episodes.size} episodes", Modifier.padding(bottom = 6.dp))
                     val last = progress.firstOrNull()?.episodePath
-                    for (episode in s.episodes) {
-                        val saved = progressByPath[episode.path]
-                        val status = when {
-                            saved == null -> ""
-                            saved.isFinished -> "Watched"
-                            else -> "at ${formatTime(saved.positionMs)}"
+                    // A long batch (300+ episodes) scrolls inside the card, and opens at the
+                    // current episode with a couple above it: watching episode 233 shouldn't
+                    // mean scrolling down from episode 1. Reopening composes this again.
+                    val listState = rememberLazyListState()
+                    val currentIndex = remember(s.episodes, last) { s.episodes.indexOfFirst { it.path == last } }
+                    LaunchedEffect(currentIndex) {
+                        if (currentIndex >= 0) listState.scrollToItem((currentIndex - EPISODE_CONTEXT_ROWS).coerceAtLeast(0))
+                    }
+                    LazyColumn(
+                        Modifier.fillMaxWidth().heightIn(max = EpisodeListMaxHeight),
+                        state = listState,
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        items(s.episodes, key = { it.path }) { episode ->
+                            val saved = progressByPath[episode.path]
+                            val status = when {
+                                saved == null -> ""
+                                saved.isFinished -> "Watched"
+                                else -> "at ${formatTime(saved.positionMs)}"
+                            }
+                            EpisodeRow(
+                                episode, status, watched = saved?.isFinished == true, current = episode.path == last,
+                            ) { onPlay(episode) }
                         }
-                        EpisodeRow(
-                            episode, status, watched = saved?.isFinished == true, current = episode.path == last,
-                        ) { onPlay(episode) }
                     }
                 }
             }

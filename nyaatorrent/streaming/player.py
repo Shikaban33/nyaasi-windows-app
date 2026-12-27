@@ -756,7 +756,8 @@ class PlayerView(QWidget):
         self._recoveries = 0
         self._playback_error = None
         # The player gives up (FFmpeg timeout) if the first bytes take too long,
-        # so only hand it the stream once the start and end are downloaded.
+        # so only hand it the stream once its prebuffer is here (the Go engine:
+        # the start; libtorrent: the start and the end).
         self._waiting_for_prebuffer = True
         self._stalled = False
         self._stall_position = -1

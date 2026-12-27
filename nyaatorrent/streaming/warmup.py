@@ -5,8 +5,9 @@ TorrentWarmer on libtorrent, for when the engine isn't there.
 
 When a result's details or episode list are opened, its torrent is added in
 the background: the file list comes from Nyaa's .torrent, peers get connected,
-and the first few MB of the episode you'd watch (plus its end, where players
-read the index) are fetched at low priority. Pressing Watch then takes over
+and the first few MB of the episode you'd watch are fetched at low priority
+(on libtorrent its end too, where players read the index; the Go engine
+fetches that when the player reads it). Pressing Watch then takes over
 that torrent (see StreamSession's `handle`) and starts almost at once.
 
 At most a few torrents are kept warm, each for a few minutes. Their data
@@ -395,8 +396,9 @@ class _GoWarm:
 
 class GoWarmer:
     """TorrentWarmer's job on the Go engine: torrents are opened there (with
-    Nyaa's .torrent), and the start and end of the episode you'd watch get a
-    background preload. take() hands the open handle to GoStreamSession.
+    Nyaa's .torrent), and the start of the episode you'd watch gets a
+    background preload (not its end: the engine fetches the index there when
+    the player reads it). take() hands the open handle to GoStreamSession.
     Same limits: MAX_WARM torrents, each dropped after IDLE_SECONDS.
 
     Thread-safe. warm(), take() and discard() are called from the GUI thread
@@ -550,8 +552,8 @@ class GoWarmer:
         self._prime(key, warm)  # (only reached when it was added)
 
     def _prime(self, key: str, warm: _GoWarm) -> None:
-        """Preload the likely episode's start (or resume point) and end, in
-        the background, once the file list is there. Not on a restarted
+        """Preload the likely episode's start (or resume point), in the
+        background, once the file list is there. Not on a restarted
         engine (as _close): handles are numbered per process, so the old one
         may be someone else's there; maintain() drops the warm torrent."""
         try:
@@ -576,7 +578,7 @@ class GoWarmer:
                 {
                     "file": video.index,
                     "head": prebuffer,
-                    "tail": TAIL_SIZE,
+                    "tail": 0,  # head only: the end is read on demand
                     "resume_at": start,
                     "resume_bytes": prebuffer if start else 0,
                     "background": True,

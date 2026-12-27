@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -30,6 +31,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,6 +48,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.Key
@@ -286,6 +290,15 @@ fun <T> OptionPicker(
 ) {
     val p = LocalPalette.current
     var open by remember { mutableStateOf(false) }
+    // A long list (the player's 300+ episodes) opens at the chosen option, a couple of
+    // options above it, instead of at the first one. Where to scroll comes from the
+    // chosen item's own layout (items can wrap to two lines).
+    val menuScroll = rememberScrollState()
+    var chosenScrollY by remember(value) { mutableStateOf<Int?>(null) }
+    LaunchedEffect(open, chosenScrollY) {
+        val y = chosenScrollY
+        if (open && y != null) menuScroll.scrollTo(y.coerceAtLeast(0))
+    }
     Box(modifier) {
         Column(
             Modifier
@@ -306,9 +319,16 @@ fun <T> OptionPicker(
                 Icon(Icons.Filled.ArrowDropDown, null, tint = p.muted)
             }
         }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }, scrollState = menuScroll) {
             options.forEach { option ->
                 DropdownMenuItem(
+                    modifier = if (option == value) {
+                        Modifier.onGloballyPositioned { c ->
+                            chosenScrollY = (c.positionInParent().y - 2 * c.size.height).toInt()
+                        }
+                    } else {
+                        Modifier
+                    },
                     text = {
                         Text(
                             display(option),

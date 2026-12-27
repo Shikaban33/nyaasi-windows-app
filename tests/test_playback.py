@@ -14,7 +14,9 @@ MainWindow watching a local batch and closing while playing; MainWindow
 streaming from a local seeder on libtorrent and on the Go engine sidecar
 (the torrent-engine package's exe, skipped when missing), whose process is
 gone once the window closed; MainWindow falling back to libtorrent when the
-sidecar exe isn't there.
+sidecar exe isn't there; on the Go engine, an MP4 with its index at the END
+starts and seeks in both players although only the file's start is preloaded
+(head only: the end is fetched when the player reads it).
 
 Guards: VLC URL with spaces needing FullyEncoded (VLC refused the MRL), the
 VLC log-callback deadlock (Qt moving VLC's window while a VLC thread waited
@@ -31,7 +33,7 @@ import time
 import unittest
 
 import helpers
-from helpers.media import episode_folder, require_video
+from helpers.media import end_index_folder, episode_folder, require_video
 from helpers.qt import (
     auto_answer_dialogs,
     catch_errors,
@@ -483,6 +485,88 @@ class MainWindowGoEngine(MainWindowTorrent):
     """The same on the Go engine sidecar (the real exe)."""
 
     go = True
+
+
+class EndIndexGoEngine(unittest.TestCase):
+    """The Go engine preloads only the start of a file (head only). An MP4
+    whose index (moov) is at the end must still start and seek: the engine
+    fetches the end when the player reads it."""
+
+    def setUp(self):
+        from helpers.seeder import make_offline
+
+        from nyaatorrent.streaming.go_engine import engine_exe
+
+        if engine_exe() is None:
+            self.skipTest("the torrent-engine package's exe is missing")
+        helpers.check_isolated()
+        make_offline()
+        self.enterContext(muted_players())
+        self.dialogs = self.enterContext(auto_answer_dialogs())
+        self.errors = self.enterContext(catch_errors())
+
+    def watch(self, engine, name):
+        from helpers.seeder import LocalSeeder, LocalTracker
+
+        from nyaatorrent.backend.models import SearchResult
+        from nyaatorrent.gui import settings
+        from nyaatorrent.gui.main_window import MainWindow
+        from nyaatorrent.streaming.go_engine import EngineProcess, GoStreamSession
+        from nyaatorrent.streaming.player import STREAM_CACHE_DIR
+
+        if engine == PLAYER_VLC and (OFFSCREEN_QPA or not vlc_backend.vlc_available()):
+            self.skipTest("VLC needs libVLC and a native window")
+        settings.SETTINGS_FILE.write_text(
+            json.dumps(
+                {
+                    "lite_mode": True,
+                    "video_player": engine,
+                    "buffer_size": "2 MB",
+                    "prewarm_torrents": False,
+                    "auto_play_next": False,
+                }
+            )
+        )
+        seeder = LocalSeeder(
+            name=name, source=end_index_folder(2), rate=1500 * 1024, piece=64 * 1024
+        )
+        self.addCleanup(seeder.close)
+        tracker = LocalTracker([("127.0.0.1", seeder.port)])
+        self.addCleanup(tracker.close)
+        w = offscreen(MainWindow(), 1100, 700)
+        w.warmer.take = lambda magnet: None
+        w.engine = EngineProcess(STREAM_CACHE_DIR, extra_args=["-bind", "127.0.0.1"])
+        w.show()
+        r = SearchResult(
+            name=name, category="c", size="33 MiB", seeders=1, leechers=0,
+            date="d", magnet=tracker.magnet_for(seeder), download_url="u", url="u",
+        )  # fmt: skip
+        w._watch(r)
+        player = w._player
+        self.assertIsInstance(player.stream, GoStreamSession)
+        status = player.status_label.text
+        self.assertTrue(wait_for(lambda: player.player.position() > 0, 60), status())
+        # The buffering bar's total is the buffer size alone (no 4 MB tail)
+        self.assertEqual(player.stream.prebuffer_status()[1], 2 * 1024 * 1024)
+        duration = player.player.duration()
+        self.assertGreater(duration, 0)
+        target = duration * 6 // 10
+        player.player.setPosition(target)
+        self.assertTrue(
+            wait_for(lambda: player.player.position() > target + 500, 60), status()
+        )
+        w.close()
+        pump(1)
+        w.deleteLater()
+        pump(0.3)
+        self.assertEqual(self.dialogs, [])
+        self.assertEqual(self.errors, [], "\n".join(self.errors))
+
+    def test_qt_starts_and_seeks(self):
+        self.watch(PLAYER_QT, "EndQt")
+
+    def test_vlc_starts_and_seeks(self):
+        self.watch(PLAYER_VLC, "EndVlc")
 
 
 class MainWindowEngineChoice(unittest.TestCase):

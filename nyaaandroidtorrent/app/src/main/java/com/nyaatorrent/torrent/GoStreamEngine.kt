@@ -123,7 +123,11 @@ class GoStreamSession internal constructor(
 
     /** Guards the selection and the preloads. Engine calls under it are short (no waiting). */
     private val lock = Any()
-    /** The playing file's start: head, tail and resume point, fetched like a playing stream. */
+    /**
+     * The playing file's start: head and resume point, fetched like a playing stream.
+     * No tail (head only, like TorrServer): the engine is reader-driven, so an index
+     * at the end (MKV cues, MP4 moov) is fetched when the player reads it.
+     */
     private var start: Preload? = null
     /** Next-episode preloads by file index (null: it failed, don't retry every tick). */
     private val prefetches = HashMap<Int, Preload?>()
@@ -166,7 +170,7 @@ class GoStreamSession internal constructor(
             prefetches.remove(video.index)?.cancel()
             val (resumeAt, resumeBytes) = goResumeRange(video.size, startFraction, prebuffer)
             start = runCatching {
-                torrent.preload(video.index, prebuffer, GoSession.DEFAULT_TAIL_BYTES, resumeAt, resumeBytes, background = false)
+                torrent.preload(video.index, prebuffer, 0, resumeAt, resumeBytes, background = false)
             }.onFailure { Log.w(GO_LOG_TAG, "Stream $key: preload failed", it) }.getOrNull()
             // File and reader in one step, then the old reader goes: a read on it
             // carries on with the new one (same file) or ends "Episode changed"
@@ -186,7 +190,8 @@ class GoStreamSession internal constructor(
         synchronized(lock) {
             if (closed || video.index == file?.index || prefetches.containsKey(video.index)) return
             prefetches[video.index] = runCatching {
-                torrent.preload(video.index, prebuffer, GoSession.DEFAULT_TAIL_BYTES, 0, 0, background = true)
+                // Head only too: the end is read on demand once that episode plays
+                torrent.preload(video.index, prebuffer, 0, 0, 0, background = true)
             }.onFailure { Log.w(GO_LOG_TAG, "Stream $key: preloading file ${video.index} failed", it) }.getOrNull()
         }
     }
@@ -391,7 +396,7 @@ internal fun goResumeRange(fileSize: Long, startFraction: Float, prebufferBytes:
 
 /**
  * The library's numbers as the player's [BufferStatus], once a file is
- * selected. Ready when the start preload (head, tail, resume point) is here,
+ * selected. Ready when the start preload (head and resume point) is here,
  * when there is no preload (it failed: the player's reads fetch the data), or
  * when the whole file is cached.
  */

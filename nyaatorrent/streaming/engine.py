@@ -39,7 +39,9 @@ VIDEO_EXTENSIONS = {
 
 MB = 1024 * 1024
 READ_AHEAD = 16 * MB  # minimum bytes to prioritize after the play position
-TAIL_SIZE = 4 * MB  # players read the end first (MKV cues, MP4 index)
+# Players read the end first (MKV cues, MP4 index). libtorrent only: the Go
+# engine (go_engine) is reader-driven and fetches the end when it's read.
+TAIL_SIZE = 4 * MB
 PREBUFFER = 5 * MB  # default: start of the file needed before playback starts
 # Saved torrent metadata, so cached episodes can be replayed without peers
 METADATA_DIR_NAME = ".meta"

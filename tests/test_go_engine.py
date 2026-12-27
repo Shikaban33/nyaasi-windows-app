@@ -11,18 +11,20 @@ opt-out, None without the package or its exe); a lazy start, the
 handshake, a restart after the engine died (its handles are gone: streams
 open again and set up their file again) and shutdown, also when the app's
 stdin pipe closes; GoStreamSession as a drop-in for StreamSession (video
-list order and filter, the urgent preload with head/tail/resume point,
-prebuffer status, a background prefetch once per file, the read-ahead from
-the duration, reads through Range requests, stats keys, cache entry, close
-deleting the data); opening never blocks on Nyaa's .torrent: it opens with
-the magnet at once and hands the .torrent over by a second open whose extra
-handle is closed again (not after close()); stream URLs carry ?client= (the
-built-in player "player", "Open in VLC/mpv" "external", so they don't end
-each other's streams); open errors are reported; check_health's wording and
-rate-limited reannounce; the warmer opening and preloading on the engine,
-handing its handle over instead of opening twice, its limits, idle drop and
-take-while-opening; a close while the open is still on its way leaves no
-handle behind; GUI-thread calls (close, stream_url, stats, select,
+list order and filter, the urgent preload with head and resume point but no
+tail (head only, like TorrServer: the buffering bar totals the buffer size,
+not also the file's last 4 MB), prebuffer status, a background prefetch
+once per file, the read-ahead from the duration, reads through Range
+requests, stats keys, cache entry, close deleting the data); opening never
+blocks on Nyaa's .torrent: it opens with the magnet at once and hands the
+.torrent over by a second open whose extra handle is closed again (not after
+close()); stream URLs carry ?client= (the built-in player "player", "Open
+in VLC/mpv" "external", so they don't end each other's streams); open errors
+are reported; check_health's wording and rate-limited reannounce; the
+warmer opening and preloading on the engine, handing its handle over
+instead of opening twice, its limits, idle drop and take-while-opening; a
+close while the open is still on its way leaves no handle behind; GUI-thread
+calls (close, stream_url, stats, select,
 prebuffer_status) never wait for an engine request held under the session's
 lock or for an engine start (after a crash the torrent is opened again in the
 background), and a close during the .torrent hand-over still deletes the data;
@@ -70,7 +72,7 @@ from helpers.seeder import wait_until
 from helpers.torrents import make_torrent
 
 from nyaatorrent.streaming import go_engine, warmup
-from nyaatorrent.streaming.engine import READ_AHEAD, TAIL_SIZE, StreamClosedError
+from nyaatorrent.streaming.engine import READ_AHEAD, StreamClosedError
 from nyaatorrent.streaming.episodes import save_metadata
 from nyaatorrent.streaming.go_engine import (
     EngineProcess,
@@ -238,7 +240,7 @@ class Session(FakeEngineCase):
             {
                 "file": first.index,
                 "head": MB,
-                "tail": TAIL_SIZE,
+                "tail": 0,  # head only: the engine fetches the end when read
                 "resume_at": max(0, start),
                 "resume_bytes": MB if start > 0 else 0,
                 "background": False,
@@ -249,6 +251,7 @@ class Session(FakeEngineCase):
         self.assertTrue(wait_until(lambda: s.prebuffer_status()[2], 5))
         done, needed, ready = s.prebuffer_status()
         self.assertEqual(done, needed)
+        self.assertEqual(needed, min(first.size, MB) + (MB if start > 0 else 0))
 
         data = self.source(first.path)
         self.assertEqual(s.read(100, 5000), data[100:5100])

@@ -42,7 +42,6 @@ from nyaatorrent.streaming.engine import (
     METADATA_DIR_NAME,
     PREBUFFER,
     READ_AHEAD,
-    TAIL_SIZE,
     VIDEO_EXTENSIONS,
     StreamClosedError,
     VideoFile,
@@ -893,8 +892,9 @@ class GoStreamSession:
         return order_episodes(videos_of(self._info["files"]))
 
     def select(self, video: VideoFile, start_fraction: float = 0.0) -> None:
-        """Start streaming `video` (or switch to it): its start, its end and
-        the resume point are fetched first (an urgent preload). Never blocks
+        """Start streaming `video` (or switch to it): its start (and the
+        resume point) are fetched first (an urgent preload; the end, where
+        players read the index, is fetched when the player reads it). Never blocks
         (the GUI thread calls it): the choice is recorded at once, and the
         engine requests (cancelling the old preloads, the new preload, the
         read-ahead) are sent from a thread of their own."""
@@ -970,7 +970,10 @@ class GoStreamSession:
             body = {
                 "file": video.index,
                 "head": self._prebuffer,
-                "tail": TAIL_SIZE,
+                # Head only, like TorrServer: the engine is reader-driven, so
+                # an index at the end (MKV cues, MP4 moov) is fetched when the
+                # player reads it.
+                "tail": 0,
                 "resume_at": self._start_offset,
                 "resume_bytes": self._prebuffer if self._start_offset else 0,
                 "background": False,
@@ -1008,7 +1011,8 @@ class GoStreamSession:
 
     def prebuffer_status(self) -> tuple[int, int, bool]:
         """(bytes downloaded, bytes needed, ready) of what the player needs
-        before it can start: the selected file's start, end and resume point.
+        before it can start: the selected file's start (the buffer size) and,
+        when resuming, as much again from the resume point.
         Never makes an engine request (the GUI thread calls it): the last
         known status, refreshed by refresh_prebuffer_status() (the player's
         status thread), or else by a refresh started here in the background.
@@ -1112,7 +1116,7 @@ class GoStreamSession:
         body = {
             "file": video.index,
             "head": self._prebuffer,
-            "tail": TAIL_SIZE,
+            "tail": 0,  # head only: the end is read on demand when it plays
             "resume_at": 0,
             "resume_bytes": 0,
             "background": True,

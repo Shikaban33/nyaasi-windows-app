@@ -15,13 +15,16 @@ Guards:
   covers, open details and episode lists stay), and ▲ turns Best around.
 - Library keys of base32 magnets are the hex info hash, the same key as the
   hex magnet of the same torrent.
+- A card's episode list of a long batch opened at episode 1: watching
+  episode 233 of 300, getting to 235 meant scrolling down from the top. The
+  list now opens (and reopens) scrolled to the current episode.
 """
 
 import unittest
 from unittest import mock
 
-import helpers  # noqa: F401  (isolates HOME/TEMP)
-from helpers.qt import offscreen, qt_app
+import helpers  # isolates HOME/TEMP
+from helpers.qt import offscreen, qt_app, wait_for
 from PySide6.QtWidgets import QComboBox, QLabel, QMessageBox, QVBoxLayout, QWidget
 from release_picker import SizeVerdict
 
@@ -34,9 +37,11 @@ from nyaatorrent.backend.release_checks import (
     safety_check,
     safety_reasons,
 )
+from nyaatorrent.gui import episode_list
 from nyaatorrent.gui.main_window import MainWindow
 from nyaatorrent.gui.settings import SORT_BEST, SORT_OPTIONS
 from nyaatorrent.gui.widgets import ResultCard
+from nyaatorrent.streaming.engine import VideoFile
 
 EPISODE = "[SubsPlease] Sousou no Frieren - 05 (1080p) [A1B2C3D4].mkv"
 ANY = object()  # not checked
@@ -124,6 +129,46 @@ class Card(unittest.TestCase):
         self.assertIn("⚠ Likely fake: too small", texts)
         clean = self._texts(_result(EPISODE, "1.4 GiB"))
         self.assertFalse([t for t in clean if t.startswith("⚠")])
+
+    def test_long_episode_list_opens_at_the_current_episode(self):
+        result = _result("[G] Gintama (001-300) [Batch]", "200 GiB", n=7)
+        episodes = [
+            VideoFile(i, f"Gintama/Gintama - {i + 1:03d}.mkv", 300 * 1024**2)
+            for i in range(300)
+        ]
+        # Known episodes: no fetch from Nyaa
+        episode_list._cache[torrent_key(result.magnet)] = episodes
+        self.addCleanup(episode_list._cache.pop, torrent_key(result.magnet), None)
+        progress = {
+            "episode": episodes[232].path, "episode_name": episodes[232].name,
+            "position": 60_000, "duration": 1_400_000,
+        }  # fmt: skip
+        cache = helpers.fresh_dir("episode_list")
+        noop = lambda *a: None  # noqa: E731
+        card = ResultCard(
+            result, True, noop, noop, noop, progress=progress, cache_dir=cache
+        )
+        offscreen(card)
+        self.addCleanup(card.deleteLater)
+        card.show()
+        card.toggle_episodes()
+        rows = card._episodes.rows
+        viewport = card._episodes.scroll.viewport()
+
+        def in_view(index):
+            row = rows.itemAt(index).widget()
+            top = row.mapTo(viewport, row.rect().topLeft()).y()
+            return top >= 0 and top + row.height() <= viewport.height()
+
+        self.assertTrue(wait_for(lambda: in_view(232), 5))
+        self.assertTrue(in_view(234))  # the one they want next
+        self.assertFalse(in_view(0))
+        self.assertTrue(rows.itemAt(232).widget().property("current"))
+        # Scrolled away, closed and reopened: back at their episode
+        card._episodes.scroll.verticalScrollBar().setValue(0)
+        card.toggle_episodes()
+        card.toggle_episodes()
+        self.assertTrue(wait_for(lambda: in_view(232), 5))
 
 
 class Confirm(unittest.TestCase):

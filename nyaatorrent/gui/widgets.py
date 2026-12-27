@@ -447,6 +447,7 @@ class ResultCard(QFrame):
         else:
             self._episodes.setVisible(self._episodes.isHidden())
             if not self._episodes.isHidden():
+                self._episodes.scroll_to_current()  # back at their episode
                 self.interested.emit(self.result)
 
     def _load_cover(self, title: str = "", url: str = "") -> None:

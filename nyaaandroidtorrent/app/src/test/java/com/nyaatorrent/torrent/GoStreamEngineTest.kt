@@ -200,7 +200,7 @@ class GoStreamEngineTest {
         // ExoPlayer: a read blocked for a second or more
         assertFalse(wants(since = 9_500))
         assertTrue(wants(since = 9_000))
-        // The start (head, tail, resume point) still coming
+        // The start (head and resume point) still coming
         assertTrue(wants(start = true))
         // VLC reads through the library's HTTP server, never through read():
         // the player buffering is the only sign that it waits
