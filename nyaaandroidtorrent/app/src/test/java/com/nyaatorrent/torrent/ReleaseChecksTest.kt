@@ -9,41 +9,25 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * ReleaseChecks.kt, the app's glue onto the release-picker package: anime episode numbers,
- * quality chips, safety verdicts (size per anime episode, red-flag names), batch episode order
+ * ReleaseChecks.kt, the app's glue onto the release-picker package: parseRelease with the
+ * package's anime parser, quality chips, safety verdicts (size per anime episode, red-flag names), batch episode order
  * (samples left out, creditless OP/ED after the episodes, extras folders last) and the "can this device decode it" warning.
  * Guards against false alarms on packs (size judged only for a known episode count).
  */
 class ReleaseChecksTest {
     private val mib = 1024L * 1024
 
-    // ── Anime names ──────────────────────────────────────────────────────────
+    // ── Anime names (release-picker's AnimeReleaseParser; the package tests its rules) ──
 
+    /** parseRelease uses the package's anime parser; "3-nen" was once read as episode 3. */
     @Test
-    fun animeEpisodeNumbersFromReleaseNames() {
+    fun parseReleaseReadsAnimeNames() {
         assertEquals(listOf(5), parseRelease("[SubsPlease] Show - 05 (1080p) [ABCD1234].mkv").episodes)
-        assertEquals(listOf(5), parseRelease("[Group] Show - 05v2 [1080p]").episodes)
-        assertEquals(listOf(7), parseRelease("[Group]_Show_-_07_[720p]").episodes)
-        assertEquals(listOf(5), parseRelease("[Group][Show][05][1080p]").episodes)
-        assertEquals(listOf(5), parseRelease("Show E05").episodes)
-        val s2 = parseRelease("[Group] Show S2 - 05 [1080p]")
-        assertEquals(2, s2.season)
-        assertEquals(listOf(5), s2.episodes)
-        assertFalse(s2.isPack)
-    }
-
-    @Test
-    fun animeBatchesAreRangesOrPacks() {
-        assertEquals((1..12).toList(), parseRelease("[Group] Show - 01-12 [1080p]").episodes)
-        assertEquals((1..24).toList(), parseRelease("[Group] Show - 01 ~ 24 (1080p)").episodes)
-        assertEquals((1..12).toList(), parseRelease("[Group] Show (01-12) [1080p]").episodes)
-        assertTrue(parseRelease("[Group] Show - 01-12 [1080p]").isPack)
-        assertTrue(parseRelease("[Judas] Show (Season 1) [1080p][HEVC x265 10bit] (Batch)").isPack)
-    }
-
-    @Test
-    fun aYearAfterADashIsNotAnEpisode() {
-        assertTrue(parseRelease("Show Movie - 2019 [1080p]").episodes.isEmpty())
+        assertEquals(listOf(11), parseRelease("[SubsPlease] Gintama - 3-nen Z-gumi Ginpachi-sensei - 11 (1080p)").episodes)
+        assertEquals(
+            (1..12).toList(),
+            parseRelease("[SubsPlease] Gintama - 3-nen Z-gumi Ginpachi-sensei (01-12) (1080p) [Batch]").episodes,
+        )
     }
 
     @Test

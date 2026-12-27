@@ -15,7 +15,7 @@ libvlc = "3.7.8"
 # Streaming engine (anacrolix/torrent via gomobile), from GitHub Packages: see settings.gradle.kts
 torrentEngine = "0.3.0"
 # Release-name parsing, safety checks and device decoders (plain Kotlin/JVM), same repository
-releasePicker = "0.2.0"
+releasePicker = "0.3.0"
 junit = "4.13.2"
 
 [libraries]

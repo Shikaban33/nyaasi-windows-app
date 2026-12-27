@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +32,9 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractScrollArea,
+    QButtonGroup,
     QCheckBox,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -53,6 +55,7 @@ from nyaatorrent.backend.release_checks import (
     safety_reasons,
 )
 from nyaatorrent.gui.anime_details import AnimeDetailsPanel, rounded_cover
+from nyaatorrent.gui.flow_layout import FlowLayout
 from nyaatorrent.gui.styles import badge_style, palette, set_role
 from nyaatorrent.gui.utils import plain_tooltip, short_date
 
@@ -245,8 +248,9 @@ class _Reveal(QWidget):
 def _flush_layouts() -> None:
     """Apply pending layout changes now, from the card up to the list, so the
     card, the cards below it and the scroll range all move in the same frame
-    (by default each level catches up one event later: visible jitter)."""
-    for _ in range(4):
+    (by default each level catches up one event later: visible jitter).
+    Card, group section, list, scroll area: a few levels, with room to spare."""
+    for _ in range(6):
         QCoreApplication.sendPostedEvents(None, QEvent.Type.LayoutRequest)
 
 
@@ -292,8 +296,19 @@ class _Anchor:
         bar.setValue(bar.value() + top - wanted)
 
 
+MAX_VARIANT_PILLS = 4  # more qualities than this: a dropdown
+
+
+def _variant_tip(result: SearchResult) -> str:
+    return plain_tooltip(f"{result.size} · {result.seeders} seeders")
+
+
 class ResultCard(QFrame):
     """One torrent (search result or favorite) on a glass card.
+
+    With `variants` ((label, result) pairs, the same release in other
+    qualities), a picker in the stats row switches the card between them
+    (on_variant(card, result) decides, else set_result).
 
     With details=True, clicking the card expands it in place to show the
     show's details from AniList; clicking its top row again folds it back.
@@ -316,6 +331,8 @@ class ResultCard(QFrame):
         details: bool = False,
         progress: dict[str, Any] | None = None,
         cache_dir: Path | None = None,
+        variants: Sequence[tuple[str, SearchResult]] = (),
+        on_variant: Callable[[ResultCard, SearchResult], None] | None = None,
     ) -> None:
         super().__init__()
         self.result = result
@@ -341,7 +358,11 @@ class ResultCard(QFrame):
         self.setObjectName("card")
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        # Height for width: the stats row wraps onto a second line in a narrow
+        # window, and a Fixed height (one line's) would cut that line off
+        policy = QSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(18, 14, 18, 14)
@@ -368,7 +389,8 @@ class ResultCard(QFrame):
         top = QHBoxLayout()
         top.setSpacing(8)
         # Not selectable when the card is clickable (labels would eat the click)
-        top.addWidget(_title_label(result.name, not details), stretch=1)
+        self._title = _title_label(result.name, not details)
+        top.addWidget(self._title, stretch=1)
 
         self.favorite_btn = QPushButton()
         self.favorite_btn.setFixedSize(40, 32)
@@ -377,14 +399,16 @@ class ResultCard(QFrame):
         self.favorite_btn.clicked.connect(lambda: on_toggle_favorite(self))
         top.addWidget(self.favorite_btn)
 
+        # The buttons read self.result when clicked: the quality picker can
+        # switch the card to another variant of the release
         watch_btn = _pill_button("▶  Watch", "primary")
         watch_btn.setToolTip("Stream it now, while it downloads")
-        watch_btn.clicked.connect(lambda: on_watch(result))
+        watch_btn.clicked.connect(lambda: on_watch(self.result))
         top.addWidget(watch_btn)
 
         download_btn = _pill_button("Download")
         download_btn.clicked.connect(
-            lambda: on_download(result.magnet, result.name, result.size)
+            lambda: on_download(self.result.magnet, self.result.name, self.result.size)
         )
         top.addWidget(download_btn)
         if cache_dir is not None:
@@ -394,40 +418,159 @@ class ResultCard(QFrame):
             top.addWidget(self.episodes_btn)
         layout.addLayout(top)
 
-        stats = QHBoxLayout()
-        stats.setSpacing(6)
-        # (label, palette color) pairs; restyled when the theme changes
-        self._badges = [
+        # Wraps onto a second line when the window is narrow
+        self._stats = FlowLayout(h_spacing=6, v_spacing=6)
+        self._fixed: list[QWidget] = []  # the quality picker: kept
+        self._variants = list(variants) if len(variants) > 1 else []
+        self._on_variant = on_variant
+        self._picker_buttons: list[QPushButton] = []
+        self._picker_combo: QComboBox | None = None
+        if self._variants:
+            self._fixed.append(self._make_picker())
+        for widget in self._fixed:
+            self._stats.addWidget(widget)
+        self._badges: list[tuple[QLabel, str]] = []
+        self._info_label: QLabel | None = None
+        self._fill_stats(info)
+        layout.addLayout(self._stats)
+
+        self.apply_theme(dark)
+
+    # ── Stats row and quality variants ────────────────────────────────────────
+
+    def _fill_stats(self, info: str) -> None:
+        """(Re)make the badges of self.result after the quality picker: size,
+        seeders, leechers, trusted, date, what the name says (1080p, HEVC...),
+        warnings and the "Last watched" line."""
+        for label, _color in self._badges:
+            self._stats.removeWidget(label)
+            label.deleteLater()
+        if self._info_label is not None:
+            self._stats.removeWidget(self._info_label)
+            self._info_label.deleteLater()
+            self._info_label = None
+        result = self.result
+        badges = [
             (badge(result.size), "primary"),
             (badge(f"{result.seeders} seeders"), "ok"),
             (badge(f"{result.leechers} leechers"), "warn"),
         ]
         if result.trusted:
-            self._badges.append((badge("Trusted"), "ok"))
+            badges.append((badge("Trusted"), "ok"))
         if date := short_date(result.date):
-            self._badges.append((badge(date), "muted"))
+            badges.append((badge(date), "muted"))
         # What the name says (1080p, HEVC, 10-bit...) and warnings (release-picker)
-        self._badges += [
-            (badge(chip), "muted") for chip in quality_chips(parse_release(result.name))
-        ]
+        parsed = parse_release(result.name)
+        chips = quality_chips(parsed)
+        if self._variants and parsed.resolution.label in chips:
+            chips.remove(parsed.resolution.label)  # the picker shows it
+        badges += [(badge(chip), "muted") for chip in chips]
         check = safety_check(result.name, result.size)
         reasons = "\n".join(safety_reasons(check))
         for text, danger in safety_badges(check):
             warning = badge(f"⚠ {text}")
             warning.setToolTip(plain_tooltip(reasons))
-            self._badges.append((warning, "error" if danger else "warn"))
-        for label, _color in self._badges:
-            stats.addWidget(label)
+            badges.append((warning, "error" if danger else "warn"))
+        self._badges = badges
+        for label, _color in badges:
+            self._stats.addWidget(label)
         if info:  # e.g. "Last watched: Episode 05 at 12:34"
-            info_label = QLabel(info)
-            info_label.setTextFormat(Qt.TextFormat.PlainText)  # has episode names
-            info_label.setObjectName("info")
-            stats.addSpacing(10)
-            stats.addWidget(info_label)
-        stats.addStretch()
-        layout.addLayout(stats)
+            self._info_label = QLabel(info)
+            self._info_label.setTextFormat(Qt.TextFormat.PlainText)  # episode names
+            self._info_label.setObjectName("info")
+            self._info_label.setContentsMargins(6, 0, 0, 0)
+            self._stats.addWidget(self._info_label)
 
-        self.apply_theme(dark)
+    def _make_picker(self) -> QWidget:
+        """The release's qualities: segmented pills, or a dropdown for many."""
+        current = next(
+            (i for i, (_l, r) in enumerate(self._variants) if r is self.result), 0
+        )
+        if len(self._variants) > MAX_VARIANT_PILLS:
+            combo = QComboBox()
+            combo.setObjectName("variantBox")
+            combo.setFixedHeight(32)
+            combo.setCursor(Qt.CursorShape.PointingHandCursor)
+            combo.setToolTip("Other qualities of this release")
+            for i, (label, result) in enumerate(self._variants):
+                combo.addItem(label)
+                combo.setItemData(i, _variant_tip(result), Qt.ItemDataRole.ToolTipRole)
+            combo.setCurrentIndex(current)
+            combo.currentIndexChanged.connect(self._on_variant_index)
+            self._picker_combo = combo
+            return combo
+        box = QFrame()
+        box.setObjectName("seg")
+        box.setFixedHeight(32)
+        line = QHBoxLayout(box)
+        line.setContentsMargins(2, 2, 2, 2)
+        line.setSpacing(2)
+        group = QButtonGroup(box)
+        group.setExclusive(True)
+        for i, (label, result) in enumerate(self._variants):
+            btn = QPushButton(label)
+            btn.setObjectName("segBtn")
+            btn.setCheckable(True)
+            btn.setChecked(i == current)
+            btn.setFixedHeight(26)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip(_variant_tip(result))
+            btn.clicked.connect(lambda _c=False, i=i: self._on_variant_index(i))
+            group.addButton(btn)
+            line.addWidget(btn)
+            self._picker_buttons.append(btn)
+        return box
+
+    def _on_variant_index(self, index: int) -> None:
+        if not 0 <= index < len(self._variants):
+            return
+        result = self._variants[index][1]
+        if result is self.result:
+            return
+        if self._on_variant is not None:
+            self._on_variant(self, result)  # calls set_result with its state
+        else:
+            self.set_result(result)
+
+    @property
+    def variants(self) -> list[SearchResult]:
+        """The release's quality variants (empty for a card of one)."""
+        return [result for _label, result in self._variants]
+
+    def set_result(
+        self,
+        result: SearchResult,
+        is_favorite: bool | None = None,
+        info: str = "",
+        progress: dict[str, Any] | None = None,
+    ) -> None:
+        """Show another variant of the same release: its title, badges,
+        warnings, numbers, heart and "Last watched". The episode list goes
+        (it is made again for this variant when opened); the cover and the
+        AniList details stay (same show)."""
+        self.result = result
+        self._progress = progress
+        self._title.setText(result.name)
+        self._title.setToolTip(plain_tooltip(result.name))
+        if self._episodes is not None:
+            episodes, self._episodes = self._episodes, None
+            self._layout.removeWidget(episodes)
+            episodes.hide()
+            episodes.deleteLater()
+        for i, (_label, variant) in enumerate(self._variants):
+            if variant is result:
+                if self._picker_combo is not None:
+                    self._picker_combo.blockSignals(True)
+                    self._picker_combo.setCurrentIndex(i)
+                    self._picker_combo.blockSignals(False)
+                elif i < len(self._picker_buttons):
+                    self._picker_buttons[i].setChecked(True)
+        self._fill_stats(info)
+        if is_favorite is not None:
+            self.is_favorite = is_favorite
+        self.apply_theme(self._dark)
+        if self._is_expanded or self._waiting_to_open:
+            self.interested.emit(result)  # looking at it: get this one ready
 
     def toggle_episodes(self) -> None:
         """Show or hide the episode list (between the stats and the details)."""

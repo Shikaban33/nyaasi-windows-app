@@ -78,7 +78,7 @@ requires-dist = [
     { name = "pyside6-addons", specifier = ">=6.12.1" },
     { name = "pyside6-essentials", specifier = ">=6.12.1" },
     { name = "python-vlc", specifier = ">=3.0.21203" },
-    { name = "release-picker", url = "https://github.com/Shikaban33/project-packages/releases/download/release-picker-v0.2.0/release_picker-0.2.0-py3-none-any.whl" },
+    { name = "release-picker", url = "https://github.com/Shikaban33/project-packages/releases/download/release-picker-v0.3.0/release_picker-0.3.0-py3-none-any.whl" },
     { name = "torrent-engine", marker = "sys_platform == 'win32'", url = "https://github.com/Shikaban33/project-packages/releases/download/torrent-engine-v0.3.0/torrent_engine-0.3.0-py3-none-win_amd64.whl" },
     { name = "versioning", url = "https://github.com/Shikaban33/project-packages/releases/download/versioning-v0.1.1/versioning-0.1.1-py3-none-any.whl" },
 ]
@@ -274,10 +274,10 @@ wheels = [
 
 [[package]]
 name = "release-picker"
-version = "0.2.0"
-source = { url = "https://github.com/Shikaban33/project-packages/releases/download/release-picker-v0.2.0/release_picker-0.2.0-py3-none-any.whl" }
+version = "0.3.0"
+source = { url = "https://github.com/Shikaban33/project-packages/releases/download/release-picker-v0.3.0/release_picker-0.3.0-py3-none-any.whl" }
 wheels = [
-    { url = "https://github.com/Shikaban33/project-packages/releases/download/release-picker-v0.2.0/release_picker-0.2.0-py3-none-any.whl", hash = "sha256:bb09db1f1b4d3b3585826149928a28ef7c46b410dc86c6039e6d364e8f6ebd72" },
+    { url = "https://github.com/Shikaban33/project-packages/releases/download/release-picker-v0.3.0/release_picker-0.3.0-py3-none-any.whl", hash = "sha256:74ee4353aafc2ad8287ba994ee307df5ce7542c03739ae73361791f707574c16" },
 ]
 
 [[package]]

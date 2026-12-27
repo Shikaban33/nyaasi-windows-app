@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import shutil
 from collections.abc import Callable
@@ -33,6 +34,12 @@ from PySide6.QtWidgets import (
 )
 
 from nyaatorrent.backend import categories
+from nyaatorrent.backend.grouping import (
+    Card,
+    ResultGroup,
+    group_results,
+    variant_labels,
+)
 from nyaatorrent.backend.library import Library, is_finished
 from nyaatorrent.backend.models import SearchResult
 from nyaatorrent.backend.release_checks import (
@@ -45,6 +52,7 @@ from nyaatorrent.backend.search import SEARCH_FILTERS
 from nyaatorrent.backend.torrent_service import TorrentService
 from nyaatorrent.gui.easter_egg import EasterEggController
 from nyaatorrent.gui.home_page import HomePage
+from nyaatorrent.gui.result_groups import GroupChips, GroupSection, HiddenGroupsRow
 from nyaatorrent.gui.settings import (
     AUDIO_LANGUAGE_OPTIONS,
     BUFFER_SIZE_OPTIONS,
@@ -61,6 +69,7 @@ from nyaatorrent.gui.settings import (
     VIDEO_PLAYER_OPTIONS,
     buffer_bytes,
     cache_limit_bytes,
+    hidden_groups,
     load_downloads,
     load_search_history,
     load_settings,
@@ -152,6 +161,13 @@ DOWNLOADS_PAGE = 3
 SETTINGS_PAGE = 4
 PLAYER_PAGE = 5
 
+SORT_SEEDERS = "Seeders"  # grouped: the package's own order inside a group
+# Groups opened when results come in: from the top until about this many
+# cards show (at least the top group)
+OPEN_GROUPS_CARDS = 12
+# A chip selection of this many groups or fewer opens them
+OPEN_PICKED_GROUPS = 3
+
 SORT_KEYS: dict[str, Callable[[SearchResult], float]] = {
     "Size": lambda r: parse_nyaa_size(r.size),
     "Seeders": lambda r: safe_int(r.seeders),
@@ -195,6 +211,15 @@ class MainWindow(QMainWindow):
         # Search state
         self._last_results: list[SearchResult] = []
         self._result_cards: list[ResultCard] = []
+        # Grouped results (empty when the list is flat): the sections in the
+        # list's order, the groups they show and the hidden groups' row
+        self._sections: list[GroupSection] = []
+        self._groups: list[ResultGroup] = []
+        self._hidden_row: HiddenGroupsRow | None = None
+        self._show_hidden = False  # "Hidden groups – show", for this search
+        self._chip_selection: frozenset[str] = frozenset()  # empty: all groups
+        # Groups the user folded or unfolded, by key, for the session
+        self._group_open: dict[str, bool] = {}
         self._latest_search_id: str | None = None
         self._search_counter = 0
         # Set when the Search page opens showing an earlier search: the first
@@ -414,6 +439,20 @@ class MainWindow(QMainWindow):
         self.sort_dir_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.sort_dir_btn.clicked.connect(self._toggle_sort_direction)
         bar.addWidget(self.sort_dir_btn)
+
+        self.group_btn = QPushButton("Group")
+        self.group_btn.setObjectName("groupToggle")
+        self.group_btn.setCheckable(True)
+        self.group_btn.setChecked(bool(self.settings.get("group_results", True)))
+        self.group_btn.setFixedHeight(40)
+        self.group_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.group_btn.setToolTip(
+            "Group the results by release group, the same release in other "
+            "qualities on one card.\nThe sort then orders the releases inside "
+            "each group."
+        )
+        self.group_btn.toggled.connect(self._on_group_toggle)
+        bar.addWidget(self.group_btn)
         layout.addWidget(controls)
 
         header = QHBoxLayout()
@@ -425,6 +464,12 @@ class MainWindow(QMainWindow):
         header.addWidget(self.results_count)
         header.addStretch()
         layout.addLayout(header)
+
+        self.group_chips = GroupChips()
+        self.group_chips.selection_changed.connect(self._on_chip_selection)
+        self.group_chips.hide_requested.connect(self._hide_group)
+        self.group_chips.hide()
+        layout.addWidget(self.group_chips)
 
         scroll, self.results_layout = self._scroll_list(spacing=8)
         layout.addWidget(scroll, stretch=1)
@@ -651,6 +696,16 @@ class MainWindow(QMainWindow):
         buffer_hint.setWordWrap(True)
         buffer_hint.setObjectName("hint")
         form.addRow(buffer_hint)
+
+        search_title = QLabel("Search")
+        search_title.setObjectName("sectionTitle")
+        form.addRow(search_title)
+        hidden_box = QWidget()
+        self.hidden_groups_layout = QVBoxLayout(hidden_box)
+        self.hidden_groups_layout.setContentsMargins(0, 0, 0, 0)
+        self.hidden_groups_layout.setSpacing(6)
+        form.addRow("Hidden release groups", hidden_box)
+        self._refresh_hidden_groups_list()
         # Scrolls when the window is too short, instead of squashing the rows
         scroll, rows = self._scroll_list(0)
         rows.insertWidget(0, card)
@@ -719,6 +774,7 @@ class MainWindow(QMainWindow):
             self.home_page.load_once()
         if index == SETTINGS_PAGE:
             self._update_cache_usage()
+            self._refresh_hidden_groups_list()
         if index == FAVORITES_PAGE:
             self._refresh_favorites()  # picks up new favorites and progress
         self.stacked.setCurrentIndex(index)
@@ -775,6 +831,8 @@ class MainWindow(QMainWindow):
         )
         for card in self._result_cards + self._favorite_cards:
             card.apply_theme(self._dark)
+        for section in self._sections:
+            section.apply_theme(self._dark)
         self._refresh_nav_styles()
 
     # ── Settings ──────────────────────────────────────────────────────────────
@@ -912,6 +970,8 @@ class MainWindow(QMainWindow):
 
         self._last_results = []
         self._clear_results()
+        self._show_hidden = False
+        self._chip_selection = frozenset()
         self.results_count.setText("Searching...")
         self._search_counter += 1
         self._latest_search_id = f"search:{self._search_counter}"
@@ -937,6 +997,9 @@ class MainWindow(QMainWindow):
         if not self._last_results:
             return
         self._clear_results()
+        if self._grouped():
+            self._render_groups()
+            return
         results = self._sorted_results(self._last_results)
         self.results_count.setText(f"{len(results)} results")
         for result in results:
@@ -947,6 +1010,9 @@ class MainWindow(QMainWindow):
     def _reorder_results(self) -> None:
         """Put the shown cards in the current sort order. The cards are moved,
         not rebuilt: their covers, open details and episode lists stay."""
+        if self._sections:
+            self._reorder_groups()
+            return
         cards = {id(card.result): card for card in self._result_cards}
         results = self._last_results
         if len(cards) != len(self._result_cards) or set(cards) != {
@@ -972,10 +1038,215 @@ class MainWindow(QMainWindow):
         return sorted(results, key=key, reverse=not self.sort_ascending)
 
     def _clear_results(self) -> None:
+        for section in self._sections:  # (their cards go with them)
+            self.results_layout.removeWidget(section)
+            section.hide()
+            section.deleteLater()
+        self._sections = []
+        self._groups = []
+        if self._hidden_row is not None:
+            self.results_layout.removeWidget(self._hidden_row)
+            self._hidden_row.deleteLater()
+            self._hidden_row = None
         for card in self._result_cards:
             self.results_layout.removeWidget(card)
             card.deleteLater()
         self._result_cards.clear()
+        self.group_chips.hide()
+
+    # ── Grouped results ───────────────────────────────────────────────────────
+
+    def _grouped(self) -> bool:
+        return bool(self.settings.get("group_results", True))
+
+    def _on_group_toggle(self, on: bool) -> None:
+        self._save_setting("group_results", on)
+        self._render_results()
+
+    def _result_groups(self) -> list[ResultGroup]:
+        """The last results by release group; inside a group, the sort box's
+        order (Seeders: the package's own order)."""
+        hidden = hidden_groups(self.settings)
+        results = self._last_results
+        if self.sort_box.currentText() == SORT_SEEDERS:
+            return group_results(results, reverse=self.sort_ascending, hidden=hidden)
+        return group_results(
+            results, order=self._sorted_results(results), hidden=hidden
+        )
+
+    def _render_groups(self) -> None:
+        self._groups = self._result_groups()
+        shown = 0  # cards shown by the groups opened so far
+        for group in self._groups:
+            if group.hidden and not self._show_hidden:
+                is_open = False  # hidden groups wait folded (no cards made)
+            else:
+                is_open = self._group_open.get(group.key)
+                if is_open is None:
+                    is_open = not group.hidden and shown < OPEN_GROUPS_CARDS
+            if is_open and not group.hidden:
+                shown += len(group.cards)
+            section = GroupSection(group, self._make_group_card, is_open, self._dark)
+            section.open_changed.connect(self._on_group_open_changed)
+            section.only_requested.connect(self._only_group)
+            section.hide_requested.connect(self._hide_group)
+            self._sections.append(section)
+            self.results_layout.insertWidget(self.results_layout.count() - 1, section)
+        self._hidden_row = HiddenGroupsRow()
+        self._hidden_row.clicked.connect(self._show_hidden_groups)
+        self.results_layout.insertWidget(
+            self.results_layout.count() - 1, self._hidden_row
+        )
+        self._update_group_visibility()
+
+    def _make_group_card(self, card: Card) -> ResultCard:
+        """A release's card (GroupSection makes them when it first opens),
+        showing the variant the user watched or favorited, else the package's
+        best (most seeded)."""
+        members = list(card.members)
+        chosen = next(
+            (r for r in members if self.library.last_watched(r.magnet)),
+            next((r for r in members if self.library.is_favorite(r.magnet)), None),
+        )
+        widget = self._make_card(
+            chosen or card.best,
+            variants=list(zip(variant_labels(card), members, strict=True)),
+        )
+        self._result_cards.append(widget)
+        return widget
+
+    def _on_variant(self, card: ResultCard, result: SearchResult) -> None:
+        """A card's quality picker chose another variant of its release."""
+        card.set_result(
+            result,
+            is_favorite=self.library.is_favorite(result.magnet),
+            info=self._watch_info(result.magnet),
+            progress=self.library.last_watched(result.magnet),
+        )
+
+    def _update_group_visibility(self) -> None:
+        """The hidden groups' row, the chips and which sections show."""
+        listed = [g for g in self._groups if self._show_hidden or not g.hidden]
+        hidden = [g.name for g in self._groups if g.hidden]
+        if self._hidden_row is not None:
+            self._hidden_row.set_count(hidden)
+            self._hidden_row.setVisible(bool(hidden) and not self._show_hidden)
+        total = sum(g.files for g in listed)
+        releases = sum(len(g.cards) for g in listed)
+        self.results_count.setText(  # what is shown, like the All chip
+            f"{total} results · {releases} releases · {len(listed)} groups"
+        )
+        self.group_chips.set_groups(listed, total, self._chip_selection)
+        self.group_chips.setVisible(bool(listed))
+        self._chip_selection = self.group_chips.selected
+        self._filter_sections()
+
+    def _filter_sections(self) -> None:
+        """Only the groups the chips picked (all when none), never hidden
+        ones (unless shown for this search). Sections are shown or hidden,
+        never rebuilt."""
+        picked = self._chip_selection
+        for section in self._sections:
+            group = section.group
+            allowed = self._show_hidden or not group.hidden
+            section.setVisible(allowed and (not picked or group.key in picked))
+
+    def _on_chip_selection(self, picked: frozenset[str]) -> None:
+        self._chip_selection = picked
+        if picked and len(picked) <= OPEN_PICKED_GROUPS:
+            for section in self._sections:  # a few groups picked: open them
+                if section.key in picked and not section.is_open:
+                    section.set_open(True)
+        self._filter_sections()
+
+    def _only_group(self, key: str) -> None:
+        """A header's "Only this group": the chips pick just that group."""
+        self.group_chips.set_selected(frozenset({key}))
+        self._on_chip_selection(self.group_chips.selected)
+
+    def _on_group_open_changed(self, key: str, is_open: bool) -> None:
+        self._group_open[key] = is_open
+
+    def _show_hidden_groups(self) -> None:
+        self._show_hidden = True
+        self._update_group_visibility()
+
+    def _hide_group(self, key: str, name: str) -> None:
+        """ "Hide this group": gone from the results (a row at the end stands
+        for it) until unhidden in Settings."""
+        if not key:
+            return  # the Unknown bucket isn't a group
+        hidden = hidden_groups(self.settings)
+        hidden[key] = name
+        self._save_setting("hidden_groups", hidden)
+        self._set_group_hidden(key, True)
+        self._refresh_hidden_groups_list()
+
+    def _unhide_group(self, key: str) -> None:
+        hidden = hidden_groups(self.settings)
+        hidden.pop(key, None)
+        self._save_setting("hidden_groups", hidden)
+        self._set_group_hidden(key, False)
+        self._refresh_hidden_groups_list()
+
+    def _set_group_hidden(self, key: str, on: bool) -> None:
+        """Mark a shown group (un)hidden in place: no cards are rebuilt."""
+        if not self._sections:
+            return
+        self._groups = [
+            dataclasses.replace(g, hidden=on) if g.key == key else g
+            for g in self._groups
+        ]
+        for section in self._sections:
+            if section.key == key:
+                section.group = dataclasses.replace(section.group, hidden=on)
+        if on:
+            self._chip_selection = self._chip_selection - {key}
+        self._update_group_visibility()
+
+    def _reorder_groups(self) -> None:
+        """The sort changed: the cards inside each group move (the groups keep
+        the package's order); nothing is rebuilt."""
+        groups = self._result_groups()
+        if [g.key for g in groups] != [s.key for s in self._sections]:
+            self._render_results()  # not the same results
+            return
+        hidden = {g.key for g in self._groups if g.hidden}
+        self._groups = [dataclasses.replace(g, hidden=g.key in hidden) for g in groups]
+        for section, group in zip(self._sections, self._groups, strict=True):
+            section.set_group(group)
+        self._result_cards = [c for s in self._sections for c in s.cards]
+
+    def _refresh_hidden_groups_list(self) -> None:
+        """Settings: the hidden release groups, each with an Unhide button."""
+        layout = self.hidden_groups_layout
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        hidden = hidden_groups(self.settings)
+        if not hidden:
+            none = QLabel("None. Right-click a group in the search results to hide it.")
+            none.setObjectName("hint")
+            none.setWordWrap(True)
+            layout.addWidget(none)
+            return
+        for key, name in sorted(hidden.items(), key=lambda kv: kv[1].lower()):
+            row = QWidget()
+            line = QHBoxLayout(row)
+            line.setContentsMargins(0, 0, 0, 0)
+            line.setSpacing(12)
+            label = QLabel(name)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            line.addWidget(label)
+            unhide = QPushButton("Unhide")
+            unhide.setFixedHeight(30)
+            unhide.setCursor(Qt.CursorShape.PointingHandCursor)
+            unhide.clicked.connect(partial(self._unhide_group, key))
+            line.addWidget(unhide)
+            line.addStretch()
+            layout.addWidget(row)
 
     def _add_search_history(self, keyword: str) -> None:
         if keyword in self.search_history:
@@ -1009,7 +1280,11 @@ class MainWindow(QMainWindow):
 
     # ── Favorites and watch progress ──────────────────────────────────────────
 
-    def _make_card(self, result: SearchResult) -> ResultCard:
+    def _make_card(
+        self,
+        result: SearchResult,
+        variants: list[tuple[str, SearchResult]] | None = None,
+    ) -> ResultCard:
         card = ResultCard(
             result,
             self._dark,
@@ -1021,6 +1296,8 @@ class MainWindow(QMainWindow):
             details=not self._lite(),  # Lite mode: no AniList covers or details
             progress=self.library.last_watched(result.magnet),
             cache_dir=STREAM_CACHE_DIR,
+            variants=variants or (),
+            on_variant=self._on_variant,
         )
         card.expanded.connect(self._on_card_expanded)
         card.interested.connect(self._prewarm)

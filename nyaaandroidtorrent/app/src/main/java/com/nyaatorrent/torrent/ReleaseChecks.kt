@@ -3,9 +3,8 @@ package com.nyaatorrent.torrent
 import com.nyaatorrent.data.guessTitle
 import io.github.shikaban33.releasepicker.DeviceCaps
 import io.github.shikaban33.releasepicker.DolbyVision
-import io.github.shikaban33.releasepicker.MAX_NAME_CHARS
+import io.github.shikaban33.releasepicker.AnimeReleaseParser
 import io.github.shikaban33.releasepicker.ReleaseInfo
-import io.github.shikaban33.releasepicker.ReleaseParser
 import io.github.shikaban33.releasepicker.Resolution
 import io.github.shikaban33.releasepicker.SizeVerdict
 import io.github.shikaban33.releasepicker.decodableOn
@@ -25,86 +24,16 @@ import kotlin.math.roundToLong
 private const val NOT_GLUED_LEFT = """(?<![\p{L}\p{N}])"""
 private const val NOT_GLUED_RIGHT = """(?![\p{L}\p{N}])"""
 
-/** "Show - 05", "Show - 05v2", "Show - 01 ~ 12", "Show - 01-12" (a range is a batch). */
-private val DASH_EPISODE = Regex(
-    """\s-\s+(\d{1,4})(?:v\d{1,2})?(?:\s*[-~]\s*(\d{1,4})(?:v\d{1,2})?)?$NOT_GLUED_RIGHT""",
-)
-
-/**
- * "Show S2 - 05", "Show S2 - 01-12": season 2's episode 5 (or 1-12). The package's parser reads
- * "S2 - 05" as the season range 2-5, a scene form ("S01-05") that anime names don't use with spaces.
- */
-private val SEASON_DASH_EPISODE = Regex(
-    """$NOT_GLUED_LEFT[sS](\d{1,2})\s+-\s+(\d{1,4})(?:v\d{1,2})?(?:\s*[-~]\s*(\d{1,4})(?:v\d{1,2})?)?$NOT_GLUED_RIGHT""",
-)
-
-/** "[05]", "[05v2]". Three digits at most: "[2024]" is a year. */
-private val BRACKET_EPISODE = Regex("""\[(\d{1,3})(?:v\d{1,2})?\]""") // Android needs ] escaped
-
-/** "[01-12]", "(01 ~ 24)": a batch. */
-private val BRACKET_RANGE = Regex("""[\[(](\d{1,3})\s*[-~]\s*(\d{1,3})[\])]""")
-
-/** Words that make a release a batch whatever numbers it names. */
-private val BATCH = Regex("${NOT_GLUED_LEFT}(?:batch|complete)$NOT_GLUED_RIGHT", RegexOption.IGNORE_CASE)
-
 /** Creditless openings and endings: "NCOP", "NCED2", "NC OP", "Creditless", "OP1", "ED02". */
 private val CREDITLESS = Regex(
     "$NOT_GLUED_LEFT(?:nc[ ._-]?(?:op|ed)\\d{0,2}|creditless|(?:op|ed)\\d{1,2})(?:v\\d)?$NOT_GLUED_RIGHT",
     RegexOption.IGNORE_CASE,
 )
 
-/** Longest episode range taken as a batch ("01-12"); anything wider is not a range. */
-private const val MAX_RANGE = 2000
-
-private fun episodeSpan(first: Int, last: Int?): List<Int> =
-    if (last != null && last > first && last - first <= MAX_RANGE) (first..last).toList() else listOf(first)
-
 /**
- * The package's parser plus anime naming: "Show - 05", "Show S2 - 05", "[05]", underscores for
- * spaces, "01 ~ 12" ranges and "Batch". Used where the package's parser names no episode; its
- * answer stands otherwise ("S01E05", "E05", "Episode 5", "Season 2 - 05").
+ * What a release (or file) name says: resolution, codec, episodes... The package's
+ * [AnimeReleaseParser] reads anime naming too ("Show - 05", "Show S2 - 05", "[05]", batches).
  */
-object AnimeReleaseParser : ReleaseParser {
-    override fun parse(name: String): ReleaseInfo {
-        val base = ReleaseInfo.parse(name)
-        val text = name.take(MAX_NAME_CHARS).replace('_', ' ')
-        val batch = BATCH.containsMatchIn(text)
-        val seasonEpisode = if (base.episodes.isEmpty()) SEASON_DASH_EPISODE.find(text) else null
-        if (seasonEpisode != null) {
-            val season = seasonEpisode.groupValues[1].toInt()
-            val episodes = episodeSpan(seasonEpisode.groupValues[2].toInt(), seasonEpisode.groupValues[3].toIntOrNull())
-            return base.copy(
-                season = season,
-                seasons = listOf(season),
-                episodes = episodes,
-                isPack = batch || episodes.size > 1,
-            )
-        }
-        val episodes = if (base.episodes.isEmpty()) animeEpisodes(text, base.year) else emptyList()
-        return when {
-            episodes.isNotEmpty() -> base.copy(episodes = episodes, isPack = batch || episodes.size > 1)
-            batch && !base.isPack -> base.copy(isPack = true)
-            else -> base
-        }
-    }
-
-    private fun animeEpisodes(text: String, year: Int?): List<Int> {
-        DASH_EPISODE.find(text)?.let { m ->
-            val first = m.groupValues[1].toInt()
-            // "Movie - 2019": a year, not episode 2019
-            if (!(m.groupValues[1].length == 4 && first == year)) {
-                return episodeSpan(first, m.groupValues[2].toIntOrNull())
-            }
-        }
-        BRACKET_RANGE.find(text)?.let { m ->
-            return episodeSpan(m.groupValues[1].toInt(), m.groupValues[2].toInt())
-        }
-        BRACKET_EPISODE.find(text)?.let { return listOf(it.groupValues[1].toInt()) }
-        return emptyList()
-    }
-}
-
-/** What a release (or file) name says: resolution, codec, episodes... */
 fun parseRelease(name: String): ReleaseInfo = AnimeReleaseParser.parse(name)
 
 // ── Quality chips ────────────────────────────────────────────────────────────

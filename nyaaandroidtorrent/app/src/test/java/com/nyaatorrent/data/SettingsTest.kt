@@ -148,11 +148,17 @@ class SettingsTest {
             sort = SortOption.DATE,
             lastQuery = "frieren",
             searchHistory = listOf("frieren", "one piece"),
+            groupResults = false,
+            hiddenGroups = mapOf("erairaws" to "Erai-raws", "?unknown" to "Unknown (no group)"),
         )
         val prefs = FakePrefs()
         writeSettings(s, prefs)
         assertEquals(s, parseSettings(prefs))
         assertEquals("frieren\none piece", prefs.values["search_history"])
+        // A hidden group's name with a tab or line break still reads back as one group
+        val odd = AppSettings(hiddenGroups = mapOf("ember" to "EMBER\tencodes\n"))
+        writeSettings(odd, prefs)
+        assertEquals(mapOf("ember" to "EMBER encodes"), parseSettings(prefs).hiddenGroups)
     }
 
     @Test

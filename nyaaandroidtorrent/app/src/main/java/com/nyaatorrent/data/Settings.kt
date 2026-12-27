@@ -74,6 +74,13 @@ data class AppSettings(
     val lastQuery: String = "",
     /** Recent searches, newest first (at most [SEARCH_HISTORY_LIMIT]). */
     val searchHistory: List<String> = emptyList(),
+    /** Search results grouped by release group, with merged qualities; off: the flat list. */
+    val groupResults: Boolean = true,
+    /**
+     * Release groups hidden from search results: their key (release-picker's ReleaseGroup.key,
+     * or UNKNOWN_GROUP_KEY) -> the name shown in Settings to unhide them.
+     */
+    val hiddenGroups: Map<String, String> = emptyMap(),
 )
 
 /** Settings kept in SharedPreferences, observable as a StateFlow. */
@@ -153,7 +160,20 @@ internal fun parseSettings(p: SettingsReader): AppSettings {
         searchHistory = p.getString("search_history", null)
             ?.split('\n')?.filter { it.isNotBlank() }?.take(SEARCH_HISTORY_LIMIT)
             ?: d.searchHistory,
+        groupResults = p.getBoolean("group_results", d.groupResults),
+        hiddenGroups = p.getString("hidden_groups", null)?.let(::parseHiddenGroups) ?: d.hiddenGroups,
     )
+}
+
+/** "key\tName" lines (see [writeSettings]); a line with no name shows its key. */
+private fun parseHiddenGroups(text: String): Map<String, String> {
+    val out = LinkedHashMap<String, String>()
+    for (line in text.split('\n')) {
+        val key = line.substringBefore('\t').trim()
+        if (key.isEmpty()) continue
+        out[key] = line.substringAfter('\t', "").trim().ifEmpty { key }
+    }
+    return out
 }
 
 /** Saves every setting (read back by [parseSettings]). */
@@ -177,6 +197,12 @@ internal fun writeSettings(s: AppSettings, out: SettingsWriter) {
     out.putString("sort", s.sort.name)
     out.putString("last_query", s.lastQuery)
     out.putString("search_history", s.searchHistory.joinToString("\n"))
+    out.putBoolean("group_results", s.groupResults)
+    // One "key<TAB>name" line per group: a tab or line break in a name becomes a space
+    out.putString(
+        "hidden_groups",
+        s.hiddenGroups.entries.joinToString("\n") { (key, name) -> key + "\t" + name.replace(Regex("[\t\r\n]"), " ") },
+    )
 }
 
 /** [history] after searching [term]: it moves (or goes) first, at most [SEARCH_HISTORY_LIMIT] kept. */

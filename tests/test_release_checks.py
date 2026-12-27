@@ -1,11 +1,16 @@
 """Quality chips and safety warnings on result cards (backend/release_checks.py,
 the app's glue onto the release-picker package; the package tests its own
-chip, size-verdict and ranking rules).
+chip, size-verdict, ranking, anime-name and grouping rules).
 
 Guards:
-- Anime names the package alone doesn't read: "Show - 05", "Show S2 - 05"
-  (the package takes "S2 - 05" as seasons 2-5), "[05]", "01 ~ 12", "Batch".
-  A wrong episode count means a wrong size verdict.
+- parse_release reads anime names with the package's parse_anime: "Gintama -
+  3-nen Z-gumi ... - 11" was episode 3 (a number glued to a word by "-" is
+  part of the title). A wrong episode count means a wrong size verdict.
+- Grouped results (backend/grouping.py): groups by the total seeders their
+  header shows, not their best card (SubsPlease's seeders are spread over
+  three qualities and it sank below groups with fewer), the Unknown bucket
+  last, hidden groups flagged (not dropped), the sort box ordering cards
+  only inside a group, the same torrent listed once.
 - A show whose title is a red-flag word ("Crack") isn't flagged.
 - A flagged release asks before Watch/Download, once a session; a clean one
   never asks (a stray modal would also hang the GUI tests).
@@ -20,6 +25,7 @@ Guards:
   list now opens (and reopens) scrolled to the current episode.
 """
 
+import dataclasses
 import unittest
 from unittest import mock
 
@@ -28,6 +34,7 @@ from helpers.qt import offscreen, qt_app, wait_for
 from PySide6.QtWidgets import QComboBox, QLabel, QMessageBox, QVBoxLayout, QWidget
 from release_picker import SizeVerdict
 
+from nyaatorrent.backend.grouping import group_results
 from nyaatorrent.backend.library import torrent_key
 from nyaatorrent.backend.models import SearchResult
 from nyaatorrent.backend.release_checks import (
@@ -45,22 +52,16 @@ from nyaatorrent.streaming.engine import VideoFile
 
 EPISODE = "[SubsPlease] Sousou no Frieren - 05 (1080p) [A1B2C3D4].mkv"
 ANY = object()  # not checked
+GINPACHI = "[SubsPlease] Gintama - 3-nen Z-gumi Ginpachi-sensei"
 
 
 class Parsing(unittest.TestCase):
     def test_anime_names(self):
         # name: (episodes, season, is_pack)
         cases = {
-            EPISODE: ((5,), None, False),
-            "[Group] Show - 05v2 [720p]": ((5,), None, False),
-            "[Erai-raws] Show S2 - 05 [1080p]": ((5,), 2, False),
-            "[Group] Show [05][1080p]": ((5,), None, False),
-            "[Group] Show - 01 ~ 12 [BD 1080p]": (tuple(range(1, 13)), None, True),
-            "[Group] Show [01-24][BD]": (tuple(range(1, 25)), None, True),
-            "[Group]_Show_-_07_[480p]": ((7,), None, False),
-            "Show S01E05 1080p WEB": ((5,), 1, False),
-            "Show Movie - 2019 (2019) [1080p]": ((), ANY, ANY),  # a year
-            "[Group] Show Batch [1080p]": (ANY, ANY, True),
+            # "3-nen" is part of the title, not episode 3
+            f"{GINPACHI} - 11 (1080p)": ((11,), ANY, False),
+            f"{GINPACHI} (01-12) (1080p) [Batch]": (tuple(range(1, 13)), ANY, True),
         }
         for name, expected in cases.items():
             with self.subTest(name):
@@ -229,6 +230,7 @@ class BestSort(unittest.TestCase):
         window.sort_box = QComboBox(window)
         window.sort_box.addItems(SORT_OPTIONS)
         window.sort_ascending = False
+        window._sections = []  # flat list (no groups)
         window.results_layout = layout = QVBoxLayout(window)
         layout.addStretch()
         window._sorted_results = lambda r: MainWindow._sorted_results(window, r)
@@ -257,6 +259,44 @@ class BestSort(unittest.TestCase):
         self.assertEqual(shown(), best_order(results)[::-1])
         self.assertEqual(set(window._result_cards), cards)
         window._render_results.assert_not_called()
+
+
+class Grouping(unittest.TestCase):
+    def test_order_hidden_sort_and_duplicates(self):
+        sp_fhd = _result("[SubsPlease] Show - 05 (1080p).mkv", "1.4 GiB", 100, n=1)
+        sp_hd = _result("[SubsPlease] Show - 05 (720p).mkv", "700 MiB", 300, n=2)
+        sp_06 = _result("[SubsPlease] Show - 06 (1080p).mkv", "1.4 GiB", 40, n=3)
+        erai = _result("[Erai-raws] Show - 05 [1080p]", "1.3 GiB", 200, n=4)
+        judas = _result("[Judas] Show - 05 [1080p]", "1.2 GiB", 350, n=6)
+        loose = _result("Show 05 1080p WEB", "1.2 GiB", 900, n=5)  # no group
+        dup = dataclasses.replace(erai)  # the same torrent listed twice
+        nyaa = [loose, sp_06, erai, judas, sp_fhd, dup, sp_hd]
+
+        groups = group_results(nyaa, hidden={"erairaws"})
+        # SubsPlease (440 in all) before Judas, whose one card (350) beats
+        # SubsPlease's best (300). The most seeded name has no group: Unknown
+        # still comes last
+        self.assertEqual(
+            [(g.name, g.hidden) for g in groups],
+            [
+                ("SubsPlease", False),
+                ("Judas", False),
+                ("Erai-raws", True),
+                ("Unknown", False),
+            ],
+        )
+        self.assertEqual(
+            [c.members for c in groups[0].cards], [(sp_hd, sp_fhd), (sp_06,)]
+        )
+        self.assertEqual(groups[2].files, 1)
+        # The sort box (here Nyaa's order) orders cards inside each group only
+        by_nyaa = group_results(nyaa, order=nyaa)
+        self.assertEqual([g.key for g in by_nyaa], [g.key for g in groups])
+        self.assertEqual(
+            [c.members for c in by_nyaa[0].cards], [(sp_06,), (sp_hd, sp_fhd)]
+        )
+        reverse = group_results(nyaa, reverse=True)  # Seeders ▲
+        self.assertEqual(reverse[0].cards, groups[0].cards[::-1])
 
 
 class TorrentKey(unittest.TestCase):

@@ -111,6 +111,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "buffer_size": DEFAULT_BUFFER_SIZE,
     "read_ahead": DEFAULT_READ_AHEAD,
     "cache_size": DEFAULT_CACHE_SIZE,
+    # Search results by release group (chips, headers, merged qualities)
+    "group_results": True,
+    # Release groups the user hid from search results: {group key: name}
+    "hidden_groups": {},
 }
 
 
@@ -132,6 +136,17 @@ def load_settings() -> dict[str, Any]:
         return {**DEFAULT_SETTINGS, **data}
     save_settings(DEFAULT_SETTINGS)
     return dict(DEFAULT_SETTINGS)
+
+
+def hidden_groups(settings: dict[str, Any]) -> dict[str, str]:
+    """The hidden release groups, {ReleaseGroup.key: name as written}; a
+    hand-edited list of keys is read too."""
+    data = settings.get("hidden_groups")
+    if isinstance(data, dict):
+        return {str(k): str(v or k) for k, v in data.items() if k}
+    if isinstance(data, list):
+        return {str(k): str(k) for k in data if k}
+    return {}
 
 
 def save_settings(settings: dict[str, Any]) -> None:

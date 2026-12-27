@@ -8,14 +8,12 @@ whatever the GPU can't. Pure string work: no network, no Qt.
 
 from __future__ import annotations
 
-import dataclasses
 import functools
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 from release_picker import (
-    MAX_NAME_CHARS,
     DolbyVision,
     PickPrefs,
     ReleaseCandidate,
@@ -23,91 +21,28 @@ from release_picker import (
     Resolution,
     SizeVerdict,
     info_hash_of,
+    parse_anime,
     rank_releases,
     size_verdict,
     suspicious_name,
 )
-from release_picker import parse as parse_name
 
 from nyaatorrent.backend.models import SearchResult
 from nyaatorrent.backend.titles import guess_title
 
-# ── Anime names ──────────────────────────────────────────────────────────────
-
-_NOT_GLUED_LEFT = r"(?<![^\W_])"
-_NOT_GLUED_RIGHT = r"(?![^\W_])"
-_EP = r"(\d{1,4})(?:v\d{1,2})?"
-
-# "Show - 05", "Show - 05v2", "Show - 01 ~ 12", "Show - 01-12" (a range is a batch)
-_DASH_EPISODE = re.compile(rf"\s-\s+{_EP}(?:\s*[-~]\s*{_EP})?{_NOT_GLUED_RIGHT}")
-# "Show S2 - 05": season 2's episode 5. The package reads "S2 - 05" as the
-# season range 2-5, a scene form that anime names don't use with spaces.
-_SEASON_DASH_EPISODE = re.compile(
-    rf"{_NOT_GLUED_LEFT}[sS](\d{{1,2}})\s+-\s+{_EP}(?:\s*[-~]\s*{_EP})?{_NOT_GLUED_RIGHT}"
-)
-# "[05]", "[05v2]". Three digits at most: "[2024]" is a year
-_BRACKET_EPISODE = re.compile(r"\[(\d{1,3})(?:v\d{1,2})?\]")
-# "[01-12]", "(01 ~ 24)": a batch
-_BRACKET_RANGE = re.compile(r"[\[(](\d{1,3})\s*[-~]\s*(\d{1,3})[\])]")
-# Words that make a release a batch whatever numbers it names
-_BATCH = re.compile(rf"{_NOT_GLUED_LEFT}(?:batch|complete){_NOT_GLUED_RIGHT}", re.I)
-_MAX_RANGE = 2000  # longest episode range taken as a batch ("01-12")
-
-
-def _span(first: int, last: int | None) -> tuple[int, ...]:
-    if last is not None and first < last <= first + _MAX_RANGE:
-        return tuple(range(first, last + 1))
-    return (first,)
-
-
-def _int(text: str | None) -> int | None:
-    return int(text) if text else None
-
-
-def _anime_episodes(text: str, year: int | None) -> tuple[int, ...]:
-    if m := _DASH_EPISODE.search(text):
-        first = int(m.group(1))
-        if not (len(m.group(1)) == 4 and first == year):  # "Movie - 2019"
-            return _span(first, _int(m.group(2)))
-    if m := _BRACKET_RANGE.search(text):
-        return _span(int(m.group(1)), int(m.group(2)))
-    if m := _BRACKET_EPISODE.search(text):
-        return (int(m.group(1)),)
-    return ()
-
+# ── Names ────────────────────────────────────────────────────────────────────
 
 # A search's names are read many times (chips, safety_check, the "Best" sort,
-# episode order): the answers are immutable, so they are cached
+# grouping, episode order): the answers are immutable, so they are cached
 _PARSE_CACHE_SIZE = 2048
 
 
 @functools.lru_cache(maxsize=_PARSE_CACHE_SIZE)
 def parse_release(name: str) -> ReleaseInfo:
-    """The package's parser plus anime naming: "Show - 05", "Show S2 - 05",
-    "[05]", underscores for spaces, "01 ~ 12" ranges and "Batch". The
-    package's answer stands where it names episodes ("S01E05", "E05").
-    Cached (ReleaseInfo is frozen)."""
-    base = parse_name(name)
-    text = name[:MAX_NAME_CHARS].replace("_", " ")
-    batch = bool(_BATCH.search(text))
-    if not base.episodes and (m := _SEASON_DASH_EPISODE.search(text)):
-        season = int(m.group(1))
-        episodes = _span(int(m.group(2)), _int(m.group(3)))
-        return dataclasses.replace(
-            base,
-            season=season,
-            seasons=(season,),
-            episodes=episodes,
-            is_pack=batch or len(episodes) > 1,
-        )
-    episodes = () if base.episodes else _anime_episodes(text, base.year)
-    if episodes:
-        return dataclasses.replace(
-            base, episodes=episodes, is_pack=batch or len(episodes) > 1
-        )
-    if batch and not base.is_pack:
-        return dataclasses.replace(base, is_pack=True)
-    return base
+    """A release name read with the package's anime naming (parse_anime:
+    "Show - 05", "Show S2 - 05", "[05]", "01 ~ 12" ranges, "Batch"). The
+    app's one entry point for names. Cached (ReleaseInfo is frozen)."""
+    return parse_anime(name)
 
 
 # ── Quality chips ────────────────────────────────────────────────────────────

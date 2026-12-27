@@ -294,6 +294,78 @@ def get_stylesheet(dark: bool) -> str:
         QLabel#episodeStatus {{ color: {p["primary"]}; font-size: 12px; }}
         QLabel#episodeStatus[watched="true"] {{ color: {p["ok"]}; }}
 
+        /* Release groups: chips, headers, a card's quality picker */
+        QPushButton#groupChip {{
+            background-color: {p["glass"]};
+            color: {p["muted"]};
+            border: 1px solid {p["edge_strong"]};
+            border-radius: 13px;
+            padding: 0 12px;
+            font-size: 12px;
+        }}
+        QPushButton#groupChip:hover {{
+            border: 1px solid {p["primary"]};
+            color: {p["text"]};
+        }}
+        QPushButton#groupChip:checked, QPushButton#groupChip[picked="true"] {{
+            background-color: {tint(p["primary"], 0.18)};
+            color: {p["primary"]};
+            border: 1px solid {tint(p["primary"], 0.55)};
+            font-weight: 600;
+        }}
+        QPushButton#groupToggle:checked {{
+            background-color: {tint(p["primary"], 0.18)};
+            color: {p["primary"]};
+            border: 1px solid {tint(p["primary"], 0.55)};
+            font-weight: 600;
+        }}
+        QFrame#groupHeader {{ background: transparent; border: none; }}
+        QFrame#groupHeader:hover QLabel#groupName {{ color: {p["primary"]}; }}
+        QLabel#groupName {{ font-size: 15px; font-weight: 600; }}
+        QLabel#groupNameMuted {{
+            font-size: 15px;
+            font-weight: 600;
+            color: {p["muted"]};
+        }}
+        QLabel#groupChevron, QLabel#groupMeta {{
+            color: {p["muted"]};
+            font-size: 12px;
+        }}
+        QFrame#groupRule {{ background-color: {p["edge"]}; border: none; }}
+        QPushButton#groupLink {{
+            background: transparent;
+            border: none;
+            color: {p["muted"]};
+            padding: 0 6px;
+            font-size: 12px;
+            min-height: 24px;
+            text-align: left;
+        }}
+        QPushButton#groupLink:hover {{ color: {p["primary"]}; border: none; }}
+        QFrame#seg {{
+            background-color: {p["field"]};
+            border: 1px solid {p["edge_strong"]};
+            border-radius: 12px;
+        }}
+        QPushButton#segBtn {{
+            background: transparent;
+            border: none;
+            border-radius: 10px;
+            padding: 0 10px;
+            color: {p["muted"]};
+            font-size: 12px;
+            font-weight: 600;
+        }}
+        QPushButton#segBtn:hover {{
+            color: {p["text"]};
+            background-color: {p["glass_hover"]};
+            border: none;
+        }}
+        QPushButton#segBtn:checked {{
+            background-color: {p["primary"]};
+            color: {p["on_primary"]};
+        }}
+
         /* Inputs */
         QLineEdit {{
             background-color: {p["field"]};

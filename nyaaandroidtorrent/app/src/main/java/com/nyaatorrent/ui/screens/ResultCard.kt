@@ -9,6 +9,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -26,6 +27,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -59,6 +62,9 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -86,18 +92,29 @@ import com.nyaatorrent.ui.components.HeartButton
 import com.nyaatorrent.ui.components.Hint
 import com.nyaatorrent.ui.components.PillButton
 import com.nyaatorrent.ui.components.KeyboardOnSelect
+import com.nyaatorrent.ui.components.PillShape
 import com.nyaatorrent.ui.components.focusRing
+import com.nyaatorrent.ui.theme.LocalIsTv
 import com.nyaatorrent.ui.theme.LocalPalette
+import kotlinx.coroutines.delay
 
 private const val EXPAND_MS = 380
 private val HeaderShape = RoundedCornerShape(12.dp)
 private val EpisodeListMaxHeight = 420.dp // about 10 rows; longer lists scroll
 private const val EPISODE_CONTEXT_ROWS = 2 // episodes shown above the current one
+/** Switching variants waits this long before warming the new one: quick hops don't warm each. */
+private const val VARIANT_PREWARM_DELAY_MS = 400L
 
 /**
  * One torrent on a glass card. Tapping the card (or OK on its title with a TV
  * remote) opens the show's details in place. The title and the buttons are
  * separate focus stops, so the D-pad can reach Watch, Download and the heart.
+ *
+ * A merged release (grouped search results) passes its [variants] (the same release in other
+ * qualities) with their pill [labels]: [result] is the chosen one, and drives everything on the
+ * card but the cover and the AniList details, which follow [coverName] (one name per release).
+ * [cardId] keys the card's own state (episode list open) across variant switches. [groupTag]:
+ * the release group's name, on a card shown without its group's header.
  */
 @Composable
 fun ResultCard(
@@ -110,14 +127,22 @@ fun ResultCard(
     info: String = "",
     headerFocus: FocusRequester? = null,
     watchFocus: FocusRequester? = null,
+    variants: List<SearchResult> = listOf(result),
+    labels: List<String> = emptyList(),
+    onSelectVariant: (SearchResult) -> Unit = {},
+    coverName: String = result.name,
+    cardId: String = result.key,
+    groupTag: String? = null,
 ) {
     val p = LocalPalette.current
+    val hasVariants = variants.size > 1 && labels.size == variants.size
+    val pillFocus = remember { FocusRequester() }
     // Touch: a tap anywhere on the card that isn't a button (not focusable,
     // so the remote skips it and goes to the title and the buttons)
     val cardTap = Modifier.pointerInput(onToggleExpanded) { detectTapGestures { onToggleExpanded() } }
     val ownWatchFocus = remember { FocusRequester() }
     val watchButton = watchFocus ?: ownWatchFocus
-    var episodesOpen by remember(result.key) { mutableStateOf(false) }
+    var episodesOpen by remember(cardId) { mutableStateOf(false) }
     val lite = vm.settings.collectAsStateWithLifecycle().value.liteMode
     // What the name says (release-picker, torrent/ReleaseChecks.kt): quality chips and safety
     // badges, parsed once per result (search results already off the main thread)
@@ -132,15 +157,22 @@ fun ResultCard(
             confirm = PendingConfirm(forWatch, warnings, action)
         }
     }
-    // Looking at it: get its torrent ready so Watch starts at once
+    // Looking at it: get its torrent ready so Watch starts at once. Another variant picked:
+    // wait a moment first, so hopping 1080p -> 720p -> 480p warms only where it stops
+    val lastWarmed = remember(cardId) { mutableStateOf<String?>(null) }
     LaunchedEffect(result.key, expanded, episodesOpen) {
-        if (expanded || episodesOpen) vm.prewarm(result)
+        if (expanded || episodesOpen) {
+            val previous = lastWarmed.value
+            if (previous != null && previous != result.key) delay(VARIANT_PREWARM_DELAY_MS)
+            lastWarmed.value = result.key
+            vm.prewarm(result)
+        }
     }
     GlassCard(Modifier.fillMaxWidth().then(cardTap), highlighted = expanded) {
         Column(
             Modifier
                 .then(if (headerFocus != null) Modifier.focusRequester(headerFocus) else Modifier)
-                .focusProperties { down = watchButton } // remote: title -> Watch
+                .focusProperties { down = if (hasVariants) pillFocus else watchButton } // remote: title -> quality / Watch
                 .focusRing(HeaderShape, grow = 1.01f)
                 .clip(HeaderShape)
                 .clickable(onClickLabel = if (expanded) "Hide details" else "Show details", onClick = onToggleExpanded)
@@ -148,7 +180,7 @@ fun ResultCard(
         ) {
             Row {
                 if (!lite) { // Lite mode: no AniList covers
-                    CoverThumb(result.name, vm)
+                    CoverThumb(coverName, vm)
                     Spacer(Modifier.width(14.dp))
                 }
                 Column(Modifier.weight(1f)) {
@@ -166,6 +198,7 @@ fun ResultCard(
                     }
                     Spacer(Modifier.height(8.dp))
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        groupTag?.let { Badge(it, p.rose) }
                         for (badge in facts.badges) Badge(badge.text, if (badge.danger) p.error else p.warn)
                         Badge(result.size, p.primary)
                         Badge("${result.seeders} seeders", p.ok)
@@ -186,6 +219,10 @@ fun ResultCard(
                 }
             }
         }
+        if (hasVariants) {
+            Spacer(Modifier.height(10.dp))
+            VariantPills(variants, labels, result.key, pillFocus, onSelectVariant)
+        }
         Spacer(Modifier.height(10.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             // Wraps on narrow phones instead of squeezing the buttons
@@ -205,7 +242,11 @@ fun ResultCard(
                 )
             }
             Spacer(Modifier.width(8.dp))
-            HeartButton(favorite, { actions.onToggleFavorite(result) })
+            HeartButton(favorite, {
+                // Keep this variant picked: un-hearting the default one mustn't swap the card under you
+                if (hasVariants) onSelectVariant(result)
+                actions.onToggleFavorite(result)
+            })
         }
         AnimatedVisibility(
             visible = episodesOpen,
@@ -219,7 +260,7 @@ fun ResultCard(
             enter = expandVertically(tween(EXPAND_MS)) + fadeIn(tween(EXPAND_MS)),
             exit = shrinkVertically(tween(EXPAND_MS)) + fadeOut(tween(EXPAND_MS / 2)),
         ) {
-            AnimeDetails(result.name, vm)
+            AnimeDetails(coverName, vm)
         }
     }
     confirm?.let { c ->
@@ -232,6 +273,54 @@ fun ResultCard(
             },
             onDismiss = { confirm = null },
         )
+    }
+}
+
+/**
+ * The release's qualities as pills (radio buttons): picking one switches the card to it.
+ * Focus moving across them doesn't pick (no swapping facts or warming torrents on the way).
+ */
+@Composable
+private fun VariantPills(
+    variants: List<SearchResult>,
+    labels: List<String>,
+    selectedKey: String,
+    selectedFocus: FocusRequester,
+    onSelect: (SearchResult) -> Unit,
+) {
+    val p = LocalPalette.current
+    val isTv = LocalIsTv.current
+    FlowRow(
+        Modifier.selectableGroup(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        variants.forEachIndexed { i, variant ->
+            val selected = variant.key == selectedKey
+            val label = labels[i]
+            Box(
+                Modifier
+                    .then(if (selected) Modifier.focusRequester(selectedFocus) else Modifier)
+                    .focusRing()
+                    .clip(PillShape)
+                    .background(if (selected) p.primary else p.glassStrong)
+                    .border(1.dp, if (selected) p.primary else p.edgeStrong, PillShape)
+                    .selectable(selected = selected, role = Role.RadioButton, onClick = { onSelect(variant) })
+                    .semantics { contentDescription = "$label, ${variant.size}, ${variant.seeders} seeders" }
+                    // Phones: a finger-sized target; TV: compact, the focus ring shows where you are
+                    .heightIn(min = if (isTv) 32.dp else 40.dp)
+                    .padding(horizontal = 12.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    label,
+                    color = if (selected) p.onPrimary else p.text,
+                    fontSize = 13.sp,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                    maxLines = 1,
+                )
+            }
+        }
     }
 }
 

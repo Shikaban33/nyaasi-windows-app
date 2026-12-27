@@ -97,6 +97,30 @@ fun SettingsScreen(vm: AppViewModel) {
             ) { on -> vm.updateSettings { it.copy(liteMode = on) } }
         }
 
+        SectionTitle("Search results")
+        GlassCard(Modifier.fillMaxWidth()) {
+            ToggleRow(
+                "Group by release group",
+                "One section per group (SubsPlease, Erai-raws...), each release's qualities on one card. " +
+                    "Off: one plain list.",
+                s.groupResults,
+            ) { on -> vm.setGroupedResults(on) }
+            Spacer(Modifier.height(12.dp))
+            Text("Hidden release groups", color = p.text)
+            if (s.hiddenGroups.isEmpty()) {
+                Hint("None. Long-press a group's header or chip (on a TV: its ⋯ button or the menu key) to hide it.")
+            } else {
+                Hint("Left out of search results. Show one to list it again.")
+                for ((key, name) in s.hiddenGroups) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(name, color = p.text, modifier = Modifier.weight(1f))
+                        PillButton("Show", { vm.unhideGroup(key) }, compact = true)
+                    }
+                }
+            }
+        }
+
         SectionTitle("Player")
         GlassCard(Modifier.fillMaxWidth()) {
             OptionPicker("Audio language", s.audioLanguage, AUDIO_OPTIONS, { a ->
